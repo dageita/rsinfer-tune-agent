@@ -1,0 +1,10 @@
+[
+  "Explain why matrix multiplication benefits from tiling.",
+  "Summarize how a radix cache shares prefixes.",
+  "Write a short function that merges two sorted lists.",
+  "Compare pipeline and tensor parallelism in two sentences.",
+  "Explain how a server avoids head-of-line blocking.",
+  "Why does a decode-heavy workload usually access the KV cache frequently?",
+  "Describe the tradeoff between throughput and time to first token.",
+  "Give a brief example of a reproducible performance test."
+]

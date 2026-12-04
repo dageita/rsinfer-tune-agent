@@ -1,0 +1,61 @@
+{
+  "bs1-tail": {
+    "batch": 1,
+    "contexts": [
+      127
+    ],
+    "splits": 2,
+    "row_pad": 0,
+    "q_heads": 28,
+    "kv_heads": 4,
+    "head_dim": 128,
+    "dtype": "bf16",
+    "max_splits": 8
+  },
+  "bs8-ragged": {
+    "batch": 8,
+    "contexts": [
+      257,
+      1025,
+      611,
+      94
+    ],
+    "splits": 4,
+    "row_pad": 8,
+    "q_heads": 28,
+    "kv_heads": 4,
+    "head_dim": 128,
+    "dtype": "bf16",
+    "max_splits": 8
+  },
+  "bs16-main": {
+    "batch": 16,
+    "contexts": [
+      1001,
+      1091,
+      1024
+    ],
+    "splits": 8,
+    "row_pad": 0,
+    "q_heads": 28,
+    "kv_heads": 4,
+    "head_dim": 128,
+    "dtype": "bf16",
+    "max_splits": 8
+  },
+  "bs32-long": {
+    "batch": 32,
+    "contexts": [
+      2049,
+      1539,
+      3073
+    ],
+    "splits": 8,
+    "row_pad": 0,
+    "q_heads": 28,
+    "kv_heads": 4,
+    "head_dim": 128,
+    "dtype": "bf16",
+    "max_splits": 8
+  }
+}

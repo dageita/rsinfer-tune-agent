@@ -1,0 +1,482 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+
+from .common import TuneError, boolean, number, obj, seq, slug, strict_json, string
+
+# Direction convention: +1 is higher-is-better, -1 lower-is-better.
+METRICS = {
+    "output_throughput": 1, "request_throughput": 1,
+    "mean_ttft_ms": -1, "p99_ttft_ms": -1, "mean_tpot_ms": -1, "p99_tpot_ms": -1,
+    "p99_e2e_latency_ms": -1,
+}
+MLPERF_METRICS = {
+    "mlperf_samples_per_s": 1, "mlperf_tokens_per_s": 1,
+    "mlperf_p99_ttft_ms": -1, "mlperf_p99_tpot_ms": -1, "mlperf_p99_e2e_ms": -1,
+    "mlperf_mean_ttft_ms": -1, "mlperf_mean_tpot_ms": -1,
+}
+OBJECTIVES = {**METRICS, **MLPERF_METRICS}
+MUTABLE_FLAGS = {
+    "--chunked-prefill-size", "--max-prefill-tokens", "--max-running-requests",
+    "--schedule-policy", "--schedule-conservativeness", "--cuda-graph-max-bs",
+    "--mem-fraction-static", "--attention-backend", "--prefill-attention-backend",
+    "--decode-attention-backend", "--disable-radix-cache", "--disable-overlap-schedule",
+    "--disable-cuda-graph",
+}
+OWNED_FLAGS = {
+    "--host", "--port", "--model-path", "--model", "--tokenizer-path", "--served-model-name",
+    "--api-key", "--admin-api-key", "--device", "--base-gpu-id", "--gpu-id-step",
+    "--tp", "--tp-size", "--tensor-parallel-size", "--nnodes", "--node-rank",
+    "--dist-init-addr", "--config", "--config-file", "--grpc-mode",
+    "--enable-multi-tokenizer", "--load-balance-method", "--dp", "--dp-size",
+    "--data-parallel-size", "--pp", "--pp-size", "--pipeline-parallel-size",
+    "--skip-server-warmup", "--disaggregation-mode",
+}
+
+
+def _p(base, value):
+    p = Path(string(value, "path")).expanduser()
+    return (base / p).resolve()
+
+
+def _argv(value, label, minimum=1):
+    args = tuple(string(x, label) for x in seq(value, label, minimum=minimum, maximum=48))
+    allowed = {"{python}", "{project}", "{worktree}", "{out}", "{base_url}", "{model}", "{config_dir}"}
+    for arg in args:
+        # Only interpolate whole argv elements or prefixes of paths; never call a shell.
+        for name in re.findall(r"\{[a-z_]+\}", arg):
+            if name not in allowed:
+                raise TuneError(f"{label}: unknown command placeholder {name}")
+    return args
+
+
+def _regex(value, label):
+    value = string(value, label, 300)
+    try:
+        re.compile(value)
+    except re.error as exc:
+        raise TuneError(f"{label}: invalid pattern: {exc}") from exc
+    return value
+
+
+def relative(value):
+    path = PurePosixPath(string(value, "relative path", 250))
+    if (path.is_absolute() or "." == str(path) or ".." in path.parts or ".git" in path.parts
+            or str(path) != value or not re.fullmatch(r"[A-Za-z0-9_./-]+", value)):
+        raise TuneError(f"invalid checkout-relative path: {value!r}")
+    return value
+
+
+def editable(value):
+    value = relative(value)
+    if not value.startswith(("python/sglang/srt/layers/", "python/sglang/jit_kernel/", "sgl-kernel/")):
+        raise TuneError(f"not an editable kernel source path: {value}")
+    if PurePosixPath(value).suffix not in {".py", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp"}:
+        raise TuneError(f"not a supported kernel source extension: {value}")
+    return value
+
+
+def flag_map(value, label, *, mutable=False):
+    for flag, setting in obj(value, label).items():
+        if not re.fullmatch(r"--[a-z][a-z0-9-]*", flag) or flag in OWNED_FLAGS:
+            raise TuneError(f"{label}: prohibited flag {flag!r}")
+        if mutable and flag not in MUTABLE_FLAGS:
+            raise TuneError(f"{label}: flag not in tuning allowlist: {flag}")
+        # True emits a bare flag, False/null remove it. Use scalar values with = to avoid flag injection.
+        if setting is not None and type(setting) is not bool:
+            if isinstance(setting, str):
+                string(setting, label, 512)
+            else:
+                number(setting, label, low=-1e12, high=1e12)
+    return {k: v for k, v in value.items()}
+
+
+def _lim(value, label, *, low=0, high=100.0):
+    return float(number(value, label, low=low, high=high))
+
+
+def _int(value, label, low, high):
+    return number(value, label, low=low, high=high, integer=True)
+
+
+def _metrics(value, label, low=0, high=1e12, *, metrics=OBJECTIVES):
+    return {k: _lim(v, f"{label}.{k}", low=low, high=high)
+            for k, v in obj(value, label, metrics).items()}
+
+
+def _distinct(values, label):
+    if len(values) != len(set(values)):
+        raise TuneError(f"duplicate {label}")
+
+
+@dataclass(frozen=True)
+class MLPerf:
+    argv: tuple
+    scenario: str
+    inputs: tuple
+    confirmation_argv: tuple
+    profile_argv: tuple
+
+    @classmethod
+    def parse(cls, raw, base):
+        obj(raw, "mlperf", cls.__dataclass_fields__, ("argv", "scenario", "inputs"))
+        scenario = raw["scenario"]
+        if scenario not in ("Server", "Offline"):
+            raise TuneError("MLPerf supports Server and Offline PerformanceOnly")
+        argv = _argv(raw["argv"], "mlperf.argv")
+        short = _argv(raw.get("confirmation_argv", []), "mlperf.confirmation_argv", minimum=0)
+        profile = _argv(raw.get("profile_argv", []), "mlperf.profile_argv", minimum=0)
+        for command in (argv, short, profile):
+            if command and any(not any(key in x for x in command) for key in ("{base_url}", "{out}")):
+                raise TuneError("MLPerf command must use {base_url} and {out}")
+        inputs = tuple(_p(base, p) for p in seq(raw["inputs"], "mlperf.inputs", minimum=1, maximum=40))
+        _distinct(inputs, "MLPerf input")
+        return cls(argv, scenario, inputs, short, profile)
+
+
+@dataclass(frozen=True)
+class Workload:
+    id: str
+    role: str
+    requests: int
+    concurrency: int
+    rate: object
+    seed: int
+    input_len: int
+    output_len: int
+    dataset: Path | None
+    warmup: int
+    flush_cache: bool
+    slo: dict
+    mlperf: MLPerf | None = None
+
+    @classmethod
+    def parse(cls, raw, base):
+        obj(raw, "workload", ("id", "role", "requests", "concurrency", "rate", "seed",
+                             "input_len", "output_len", "sharegpt_path", "warmup", "flush_cache",
+                             "slo", "mlperf"), ("id",))
+        mlperf = MLPerf.parse(raw["mlperf"], base) if "mlperf" in raw else None
+        if mlperf is None:
+            obj(raw, "serving workload", required=("requests", "concurrency", "output_len"))
+        requests = _int(raw.get("requests", 64), "requests", 2, 1_000_000)
+        rate = raw.get("rate", "inf")
+        role = raw.get("role", "mixed")
+        if role not in ("mixed", "prefill", "decode"):
+            raise TuneError("workload role must be mixed/prefill/decode")
+        return cls(slug(raw["id"]), role, requests,
+                   _int(raw.get("concurrency", min(8, requests)), "concurrency", 1, requests),
+                   rate if rate == "inf" else _lim(rate, "request rate", low=0.001, high=1e6),
+                   _int(raw.get("seed", 42), "seed", 0, 2**32 - 1),
+                   _int(raw.get("input_len", 1024), "input_len", 1, 2**20),
+                   _int(raw.get("output_len", 128), "output_len", 2, 2**20),
+                   _p(base, raw["sharegpt_path"]) if "sharegpt_path" in raw else None,
+                   _int(raw.get("warmup", 8), "warmup", 1, 1024),
+                   boolean(raw.get("flush_cache", True), "flush_cache"),
+                   _metrics(raw.get("slo", {}), "slo", low=1e-6,
+                            metrics=MLPERF_METRICS if mlperf else METRICS), mlperf)
+
+
+@dataclass(frozen=True)
+class Policy:
+    primary: str
+    objective: str
+    min_gain_pct: float
+    max_regression_pct: dict
+    must_improve_pct: dict
+    final_must_improve_pct: dict
+    max_noise_pct: float
+    blocks: int
+    final_blocks: int
+    max_trials: int
+    config_trials: int
+    patience: int
+    aba_requests: int
+
+    @classmethod
+    def parse(cls, raw, ids):
+        obj(raw, "policy", cls.__dataclass_fields__, ())
+        primary, metric = raw.get("primary", ids[0]), raw.get("objective", "output_throughput")
+        if primary not in ids or metric not in tuple(OBJECTIVES):
+            raise TuneError("policy primary or objective does not exist")
+        trials = _int(raw.get("max_trials", 8), "max_trials", 1, 100)
+        defaults = {k: 2.0 if sign == 1 else 3.0 for k, sign in OBJECTIVES.items()}
+        return cls(primary, metric, _lim(raw.get("min_gain_pct", 1), "min_gain_pct", low=0.001),
+                   {**defaults, **_metrics(raw.get("max_regression_pct", {}),
+                                          "max_regression_pct", high=100)},
+                   _metrics(raw.get("must_improve_pct", {}), "must_improve_pct", high=100),
+                   _metrics(raw.get("final_must_improve_pct", {}), "final_must_improve_pct", high=100),
+                   _lim(raw.get("max_noise_pct", 5), "max_noise_pct", low=0.001),
+                   _int(raw.get("blocks", 1), "blocks", 1, 10),
+                   _int(raw.get("final_blocks", 2), "final_blocks", 1, 10),
+                   trials, _int(raw.get("config_trials", min(4, trials)), "config_trials", 0, trials),
+                   _int(raw.get("patience", trials), "patience", 1, trials),
+                   _int(raw.get("aba_requests", 96), "aba_requests", 2, 1_000_000))
+
+
+@dataclass(frozen=True)
+class Profile:
+    enabled: bool
+    workloads: tuple
+    requests: int
+    warm_requests: int
+    top: int
+    min_headroom_pct: float
+    min_share_pct: float
+    min_calls: int
+    diagnose_rejections: bool
+    reprofile_each_round: bool
+
+    @classmethod
+    def parse(cls, raw, ids, primary):
+        obj(raw, "profile", cls.__dataclass_fields__, ())
+        cases = seq(raw.get("workloads", [primary]), "profile.workloads", minimum=1, maximum=12)
+        if any(x not in ids for x in cases):
+            raise TuneError("unknown profile workload")
+        _distinct(cases, "profile workloads")
+        return cls(boolean(raw.get("enabled", True), "profile.enabled"), tuple(cases),
+                   _int(raw.get("requests", 64), "profile.requests", 2, 20000),
+                   _int(raw.get("warm_requests", 16), "profile.warm_requests", 2, 20000),
+                   _int(raw.get("top", 20), "profile.top", 5, 100),
+                   _lim(raw.get("min_headroom_pct", 0.5), "profile.min_headroom_pct"),
+                   _lim(raw.get("min_share_pct", 2), "profile.min_share_pct"),
+                   _int(raw.get("min_calls", 8), "profile.min_calls", 1, 1_000_000),
+                   boolean(raw.get("diagnose_rejections", True), "profile.diagnose_rejections"),
+                   boolean(raw.get("reprofile_each_round", True), "profile.reprofile_each_round"))
+
+
+@dataclass(frozen=True)
+class GPUWatch:
+    poll_s: float
+    clean_polls: int
+    query_timeout_s: float
+    wait_timeout_s: float
+    max_retries: int
+
+    @classmethod
+    def parse(cls, raw):
+        obj(raw, "gpu_watch", cls.__dataclass_fields__)
+        return cls(_lim(raw.get("poll_s", 1), "poll_s", low=0.05, high=60),
+                   _int(raw.get("clean_polls", 3), "clean_polls", 1, 40),
+                   _lim(raw.get("query_timeout_s", 5), "query_timeout_s", low=0.1, high=120),
+                   _lim(raw.get("wait_timeout_s", 0), "wait_timeout_s", high=86400),
+                   _int(raw.get("max_retries", 0), "max_retries", 0, 100))
+
+
+@dataclass(frozen=True)
+class KnowledgeSettings:
+    directory: Path
+    refresh_on_run: bool
+    learn: bool
+
+    @classmethod
+    def parse(cls, raw, base, out):
+        obj(raw, "knowledge", cls.__dataclass_fields__)
+        return cls(_p(base, raw["directory"]) if "directory" in raw else out / "knowledge",
+                   boolean(raw.get("refresh_on_run", False), "knowledge.refresh_on_run"),
+                   boolean(raw.get("learn", True), "knowledge.learn"))
+
+
+@dataclass(frozen=True)
+class LLM:
+    provider: str = "off"
+    base_url: str = ""
+    model: str = ""
+    key_env: str = ""
+    max_calls: int = 6
+    max_output_tokens: int = 6000
+    timeout_s: int = 120
+    allow_patches: bool = False
+    token_field: str = "max_tokens"
+
+    @classmethod
+    def parse(cls, raw):
+        obj(raw, "llm", cls.__dataclass_fields__, ())
+        provider = raw.get("provider", "off")
+        allow = boolean(raw.get("allow_patches", False), "llm.allow_patches")
+        if provider == "off":
+            if allow:
+                raise TuneError("llm.allow_patches requires an API provider")
+            return cls()
+        if provider not in ("openai_compatible", "anthropic"):
+            raise TuneError("invalid llm.provider")
+        base = string(raw.get("base_url"), "llm.base_url").rstrip("/")
+        try:
+            url = urlsplit(base)
+            port = url.port
+            if (url.username is not None or url.query or url.fragment or not url.hostname
+                    or port == 0 or any(c.isspace() or c == "\\" for c in base)
+                    or (url.scheme != "https" and
+                        not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")))):
+                raise TuneError("llm.base_url needs HTTPS (HTTP only on loopback); no credentials/query")
+        except ValueError as exc:
+            raise TuneError("invalid llm.base_url") from exc
+        key = raw.get("key_env", "ANTHROPIC_API_KEY" if provider == "anthropic" else "TUNE_LLM_API_KEY")
+        if not isinstance(key, str) or (key and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)):
+            raise TuneError("llm.key_env must be an environment variable name or empty")
+        if not key and provider == "anthropic":
+            raise TuneError("Anthropic provider requires key_env")
+        field = raw.get("token_field", "max_tokens")
+        if field not in ("max_tokens", "max_completion_tokens"):
+            raise TuneError("invalid llm.token_field")
+        return cls(provider, base, string(raw.get("model"), "llm.model", 200), key,
+                   _int(raw.get("max_calls", 6), "llm.max_calls", 1, 100),
+                   _int(raw.get("max_output_tokens", 6000), "llm.max_output_tokens", 128, 32768),
+                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field)
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    kernel_regex: str
+    files: tuple
+    evaluator: tuple
+    shapes: dict
+    required_flags: dict
+    expected_speedup: float
+    min_gain_pct: float
+    max_shape_regression_pct: float
+    max_attempts: int
+    ncu_command: tuple
+    ncu_kernel_regex: str
+    manual_actions: tuple
+    shape_spec: Path | None
+
+    @classmethod
+    def parse(cls, raw, base):
+        obj(raw, "kernel task", cls.__dataclass_fields__,
+            ("id", "kernel_regex", "files", "evaluator", "shapes"))
+        files = tuple(editable(x) for x in seq(raw["files"], "files", minimum=1, maximum=8))
+        _distinct(files, "editable files")
+        regex = _regex(raw["kernel_regex"], "kernel_regex")
+        shapes = {slug(k, "shape id"): _lim(v, "shape weight", low=1e-6, high=1e6)
+                  for k, v in obj(raw["shapes"], "shapes").items()}
+        if not 1 <= len(shapes) <= 64:
+            raise TuneError("kernel task needs 1–64 weighted shapes")
+        return cls(slug(raw["id"]), regex, files, _argv(raw["evaluator"], "evaluator"), shapes,
+                   flag_map(raw.get("required_flags", {}), "required_flags"),
+                   _lim(raw.get("expected_speedup", 1.3), "expected_speedup", low=1.01, high=5),
+                   _lim(raw.get("min_gain_pct", 3), "kernel min_gain_pct", low=0.001),
+                   _lim(raw.get("max_shape_regression_pct", 3), "max_shape_regression_pct"),
+                   _int(raw.get("max_attempts", 2), "max_attempts", 1, 20),
+                   _argv(raw.get("ncu_command", []), "ncu_command", minimum=0),
+                   _regex(raw.get("ncu_kernel_regex", regex), "ncu_kernel_regex"),
+                   tuple(_p(base, x) for x in seq(raw.get("manual_actions", []), "manual_actions",
+                                                   maximum=20)),
+                   _p(base, raw["shape_spec"]) if "shape_spec" in raw else None)
+
+
+@dataclass(frozen=True)
+class Config:
+    source_repo: Path
+    source_commit: str
+    python: Path
+    model_path: Path
+    gpu_product: str
+    gpus: tuple
+    port: int
+    bench_module: str
+    flags: dict
+    sweeps: dict
+    workloads: tuple
+    parity_prompts: tuple
+    parity_tokens: int
+    policy: Policy
+    profile: Profile
+    llm: LLM
+    tasks: tuple
+    output_dir: Path
+    lock_dir: Path
+    build: tuple
+    built_pythonpaths: tuple
+    timeouts: dict
+    require_idle: bool
+    gpu_count: int
+    gpu_watch: GPUWatch
+    knowledge: KnowledgeSettings
+    config_dir: Path
+
+    @classmethod
+    def load(cls, path: Path, *, base_dir=None):
+        path = path.resolve()
+        raw = strict_json(path.read_text(encoding="utf-8"))
+        obj(raw, "config", cls.__dataclass_fields__.keys() - {"config_dir"},
+            ("source_repo", "source_commit", "python", "model_path", "gpu_product",
+             "workloads", "parity_prompts"))
+        base = Path(base_dir) if base_dir is not None else path.parent
+        commit = raw["source_commit"]
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise TuneError("source_commit must be a full, lowercase Git commit hash")
+        product = raw["gpu_product"]
+        if product not in ("L20", "H20"):
+            raise TuneError("gpu_product must be L20 or H20")
+        gpus = tuple(str(x) if type(x) is int else x
+                     for x in seq(raw.get("gpus", []), "gpus", maximum=16))
+        for gpu in gpus:
+            if not isinstance(gpu, str) or not re.fullmatch(r"\d+|GPU-[0-9a-fA-F-]+", gpu):
+                raise TuneError(f"expected a GPU index or full UUID, got {gpu!r}")
+        _distinct(gpus, "GPU selectors")
+        gpu_count = _int(raw.get("gpu_count", len(gpus)), "gpu_count", 1, 16)
+        if gpus and len(gpus) != gpu_count:
+            raise TuneError("gpu_count must equal the number of explicit gpus")
+        module = raw.get("bench_module", "sglang.bench_serving")
+        if module not in ("sglang.bench_serving", "sglang.benchmark.serving"):
+            raise TuneError("unsupported SGLang bench module")
+        workloads = tuple(Workload.parse(x, base) for x in
+                          seq(raw["workloads"], "workloads", minimum=1, maximum=12))
+        ids = [w.id for w in workloads]
+        _distinct(ids, "workload id")
+        p_raw = obj(raw.get("policy", {}), "policy")
+        primary = next((w for w in workloads if w.id == p_raw.get("primary", ids[0])), None)
+        if primary is None:
+            raise TuneError("unknown primary workload")
+        policy = Policy.parse({"objective": "mlperf_samples_per_s" if primary.mlperf else "output_throughput",
+                               **p_raw}, ids)
+        available = MLPERF_METRICS if primary.mlperf else METRICS
+        if any(k not in available for k in (policy.objective, *policy.must_improve_pct, *policy.final_must_improve_pct)):
+            raise TuneError("primary metric does not belong to its benchmark backend")
+        offline_unsupported = set(MLPERF_METRICS) - {"mlperf_samples_per_s", "mlperf_tokens_per_s"}
+        if primary.mlperf and primary.mlperf.scenario == "Offline" and offline_unsupported.intersection(
+                (policy.objective, *policy.must_improve_pct, *policy.final_must_improve_pct)):
+            raise TuneError("MLPerf Offline has no configured latency gate; use Server for TTFT/TPOT")
+        if any(w.mlperf and w.mlperf.scenario == "Offline" and offline_unsupported.intersection(w.slo)
+               for w in workloads):
+            raise TuneError("MLPerf Offline cannot use latency SLOs")
+        sweeps = {slug(k, "sweep id"): flag_map(v, f"sweep {k}", mutable=True)
+                  for k, v in obj(raw.get("sweeps", {}), "sweeps").items()}
+        if len(sweeps) > 64 or any(not v for v in sweeps.values()):
+            raise TuneError("sweeps require 1+ flags per entry, at most 64 entries")
+        tasks = tuple(Task.parse(x, base) for x in seq(raw.get("tasks", []), "tasks", maximum=20))
+        _distinct([t.id for t in tasks], "kernel task id")
+        build = _argv(raw.get("build", []), "build", minimum=0)
+        built_paths = tuple(relative(x) for x in
+                            seq(raw.get("built_pythonpaths", []), "built_pythonpaths", maximum=8))
+        if any(p.startswith("sgl-kernel/") for t in tasks for p in t.files) and not (build and built_paths):
+            raise TuneError("sgl-kernel sources require build and built_pythonpaths (no installed-wheel fallback)")
+        defaults = {"startup": 900, "bench": 2400, "http": 60, "profile": 300,
+                    "build": 1800, "kernel": 600, "ncu": 300, "doctor": 180}
+        times = {**defaults, **obj(raw.get("timeouts", {}), "timeouts", defaults)}
+        # Preserve the venv path (resolving its python symlink can silently bypass the venv).
+        python = (base / Path(string(raw["python"], "python")).expanduser()).absolute()
+        out = _p(base, raw.get("output_dir", "../runs"))
+        idle = boolean(raw.get("require_idle", True), "require_idle")
+        if not idle:
+            raise TuneError("require_idle=false is no longer supported: measurements must be isolated")
+        return cls(_p(base, raw["source_repo"]), commit, python, _p(base, raw["model_path"]),
+                   product, gpus, _int(raw.get("port", 30000), "port", 1024, 65535),
+                   module, flag_map(raw.get("flags", {}), "flags"), sweeps, workloads,
+                   tuple(string(p, "parity prompt", 2000) for p in
+                         seq(raw["parity_prompts"], "parity_prompts", minimum=1, maximum=32)),
+                   _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128), policy,
+                   Profile.parse(raw.get("profile", {}), ids, policy.primary),
+                   LLM.parse(raw.get("llm", {})), tasks, out,
+                   _p(base, raw.get("lock_dir", "/tmp/sglang-tune-locks")),
+                   build, built_paths, {k: _int(v, f"timeout {k}", 1, 43200)
+                                        for k, v in times.items()},
+                   idle, gpu_count, GPUWatch.parse(raw.get("gpu_watch", {})),
+                   KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base)
+
+    def workload(self, name):
+        return next(w for w in self.workloads if w.id == name)

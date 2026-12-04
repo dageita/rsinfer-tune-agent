@@ -1,0 +1,665 @@
+from __future__ import annotations
+
+import csv
+import fcntl
+import hashlib
+import io
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from subprocess import TimeoutExpired
+
+from .common import TuneError, canonical, http, obj, process, run, strict_json, tail, write_json
+from .control import Control, fresh, now
+from .gpu import ARCH, Contaminated, GPUUnavailable, Monitor, snapshot
+from .measure import kernel_sample, serving_sample
+from .mlperf import read_mlperf
+from .profile import ncu_focus, read_trace
+from .source import git
+
+GPU_FIELDS = "index,uuid,name,pci.bus_id,memory.total,driver_version,compute_cap"
+IMPORT_PROBE = '''
+import importlib.util
+import json
+import torch
+import os
+import sys
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+site = Path(os.environ["TUNE_SOURCE_PYTHON"]).resolve()
+module = importlib.util.find_spec("sglang")
+assert module and module.origin and site in Path(module.origin).resolve().parents, module
+expected = os.environ["TUNE_VISIBLE_GPU_COUNT"]
+assert torch.cuda.device_count() == int(expected), (torch.cuda.device_count(), expected)
+caps = [".".join(map(str, torch.cuda.get_device_capability(i))) for i in range(int(expected))]
+assert all(c == os.environ["TUNE_COMPUTE_CAP"] for c in caps), caps
+roots = [Path(p).resolve() for p in os.environ["TUNE_BUILT_ROOTS"].split(os.pathsep) if p]
+native = importlib.util.find_spec("sgl_kernel")
+if roots:
+    assert native and native.origin and any(p in Path(native.origin).resolve().parents for p in roots), native
+packages = {}
+for name in ("torch", "triton", "flashinfer-python", "sgl-kernel", "transformers", "numpy", "mlcommons-loadgen"):
+    try:
+        packages[name] = version(name)
+    except PackageNotFoundError:
+        pass
+print(json.dumps({"python_version": sys.version, "packages": packages, "torch": torch.__version__,
+                  "torch_cuda": torch.version.cuda, "caps": caps, "sglang": module.origin,
+                  "sgl_kernel": native.origin if native else None}))
+'''
+
+
+def flag_argv(flags):
+    return [name if value is True else f"{name}={value}"
+            for name, value in sorted(flags.items()) if value is not False and value is not None]
+
+
+def digest(path, check=None):
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for piece in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            if check:
+                check()
+            sha.update(piece)
+    return sha.hexdigest()
+
+
+def model_files(root):
+    # Record and guard file identity without re-reading tens of GB of weights per leg.
+    suffixes = {".safetensors", ".bin", ".pt", ".gguf", ".model", ".tiktoken", ".json", ".txt", ".jinja"}
+    files = {}
+    for p in sorted(root.rglob("*")):
+        if p.suffix not in suffixes or not p.is_file():
+            continue
+        st = p.stat()
+        files[str(p.relative_to(root))] = {"path": str(p.resolve()), "size": st.st_size,
+                                          "mtime_ns": st.st_mtime_ns}
+    return files
+
+
+class Runner:
+    def __init__(self, cfg, project, root, control=None):
+        self.cfg, self.project, self.root = cfg, project, root
+        self.base_url = f"http://127.0.0.1:{cfg.port}"
+        self.gpus = []
+        self.prepared = set()
+        self.control = control or Control(root)
+        self.monitor = None
+        self.ticket = None
+        # Scoped child environment, not a security sandbox. In particular no planner key,
+        # SSH agent, generic service credentials, inherited PYTHONPATH or preload.
+        self.env = {k: v for k, v in os.environ.items() if
+                    k in {"HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR",
+                          "CUDA_HOME", "CUDA_PATH", "CC", "CXX", "CMAKE_PREFIX_PATH",
+                          "LD_LIBRARY_PATH", "HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE"}
+                    or k.startswith("LC_")}
+        self.env.pop(cfg.llm.key_env, None)
+        self.env.update(PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1", HF_HUB_OFFLINE="1",
+                        TRANSFORMERS_OFFLINE="1", CUDA_DEVICE_ORDER="PCI_BUS_ID")
+        self.smi = "nvidia-smi"
+        self.nsys = "nsys"
+        self.ncu = "ncu"
+
+    def _run(self, argv, cwd, env, log, timeout):
+        run([str(x) for x in argv], cwd=cwd, env=env, log=log, timeout=self.cfg.timeouts[timeout],
+            check=self.check, track=self.monitor.owners.track if self.monitor else None)
+
+    def check(self):
+        self.control.check()
+        if self.ticket is not None:
+            self.monitor.check(self.ticket)
+
+    def guarded(self, label, path, fn):
+        """All legs of an evidence group share an epoch. Never reuse a partial group."""
+        if self.ticket is not None:
+            raise TuneError("nested GPU measurement group")
+        retries = 0
+        while True:
+            self.ticket = self.monitor.wait_clean(label)
+            out = fresh(path)
+            evidence = {"group": label, "session": self.control.session, "started_at": now(),
+                        "epoch": self.ticket, "state": "in_progress"}
+            write_json(out / "evidence.json", evidence)
+            self.control.event("measuring", group=label, leg=None, workload=None, message="", state="running")
+            try:
+                self.monitor.barrier(self.ticket)
+                try:
+                    value = fn(out)
+                except (TuneError, OSError) as error:
+                    if not isinstance(error, Contaminated):
+                        self.monitor.barrier(self.ticket)  # contamination is not a candidate rejection
+                    raise
+                self.monitor.barrier(self.ticket)
+                self.control.check()
+            except Contaminated as error:
+                write_json(out / "evidence.json", {**evidence, "state": "discarded", "reason": str(error)})
+                self.control.event("measurement-discarded", group=label, message=str(error))
+                retries += 1
+                if self.cfg.gpu_watch.max_retries and retries > self.cfg.gpu_watch.max_retries:
+                    raise GPUUnavailable(f"GPU retry budget reached for {label}") from error
+            except (KeyboardInterrupt, TuneError, OSError) as error:
+                write_json(out / "evidence.json", {**evidence, "state": "interrupted" if isinstance(
+                    error, KeyboardInterrupt) else "failed", "reason": str(error)})
+                raise
+            else:
+                write_json(out / "evidence.json", {**evidence, "state": "clean", "finished_at": now()})
+                return value, out
+            finally:
+                self.ticket = None
+
+    @contextmanager
+    def gpu_reservation(self, pinned=()):
+        if platform.system() != "Linux":
+            raise TuneError("doctor/run need a Linux L20/H20 worker. Use unittest for CPU-only validation.")
+        for name in (self.smi, "git", *((self.nsys,) if self.cfg.profile.enabled else ())):
+            if not shutil.which(name, path=self.env.get("PATH")):
+                raise TuneError(f"missing required command: {name}")
+        if not self.cfg.python.is_file() or not os.access(self.cfg.python, os.X_OK):
+            raise TuneError(f"configured Python is not executable: {self.cfg.python}")
+        if not self.cfg.model_path.is_dir() or not (self.cfg.model_path / "config.json").is_file():
+            raise TuneError("model_path must be a local model snapshot with config.json")
+        log = self.root / "gpu_inventory.csv"
+        self._run([self.smi, f"--query-gpu={GPU_FIELDS}", "--format=csv,noheader,nounits"],
+                  self.root, self.env, log, "doctor")
+        inv = [dict(zip(GPU_FIELDS.split(","), [x.strip() for x in row]))
+               for row in csv.reader(io.StringIO(log.read_text(encoding="utf-8"))) if len(row) == 7]
+        by_key = {d[k]: d for d in inv for k in ("index", "uuid")}
+        allowed = {d["uuid"] for d in inv}
+        inherited_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if inherited_mask is not None:
+            # CUDA ordinals are not necessarily nvidia-smi indices. Only map them when
+            # the scheduler explicitly used PCI bus order; full UUIDs are unambiguous.
+            devs = sorted(inv, key=lambda d: d["pci.bus_id"].lower())
+            mask = []
+            for token in inherited_mask.split(","):
+                token = token.strip()
+                if token.isdecimal() and os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID":
+                    index = int(token)
+                    if index < len(devs):
+                        mask.append(devs[index]["uuid"])
+                        continue
+                elif token.startswith("GPU-") and token in by_key:
+                    mask.append(token)
+                    continue
+                raise TuneError("ambiguous CUDA_VISIBLE_DEVICES; use the allocation's full GPU UUIDs "
+                                "or an explicit PCI_BUS_ID ordinal mask")
+            allowed = set(mask)
+        def eligible(dev):
+            return (dev and dev["uuid"] in allowed
+                    and re.search(rf"(?:^|\s){self.cfg.gpu_product}(?:\s|$|-)", dev["name"])
+                    and re.fullmatch(r"GPU-[0-9A-Fa-f-]+", dev["uuid"])
+                    and dev["compute_cap"] == ARCH[self.cfg.gpu_product])
+
+        requested = pinned or self.cfg.gpus
+        pool = [by_key.get(s) for s in requested] if requested else [
+            d for d in sorted(inv, key=lambda row: row["pci.bus_id"]) if eligible(d)]
+        if len(pool) < self.cfg.gpu_count or any(not eligible(d) for d in pool):
+            raise TuneError(f"not enough verified, visible {self.cfg.gpu_product} devices (need {self.cfg.gpu_count})")
+        if len({d["uuid"] for d in pool}) != len(pool):
+            raise TuneError("two selectors resolved to the same physical GPU")
+        if not requested:
+            try:
+                initial = snapshot(self.smi, self.env, [d["uuid"] for d in pool], self.cfg.gpu_watch.query_timeout_s)
+                pool.sort(key=lambda d: bool(initial[d["uuid"]]["processes"]))
+            except TuneError:
+                pass  # Ownership monitor below must establish visibility before any GPU work.
+        self.cfg.lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_start = time.monotonic()
+        waited = False
+        while True:
+            self.control.check()
+            with ExitStack() as stack:
+                selected = []
+                for dev in pool:
+                    uuid = dev["uuid"]
+                    lock = (self.cfg.lock_dir / (uuid + ".lock")).open("a+")
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock.close()
+                        if requested:
+                            break
+                        continue
+                    stack.enter_context(lock)
+                    selected.append(dev)
+                    if len(selected) == self.cfg.gpu_count:
+                        break
+                if len(selected) == self.cfg.gpu_count:
+                    self.gpus = selected
+                    uuids = [d["uuid"] for d in selected]
+                    self.env.update(CUDA_VISIBLE_DEVICES=",".join(uuids),
+                                    PATH=str(self.cfg.python.parent) + os.pathsep + self.env.get("PATH", os.defpath))
+                    write_json(self.root / "gpus.json", selected)
+                    self.control.event("gpu-reserved", gpu_uuids=uuids, state="running")
+                    self.monitor = stack.enter_context(Monitor(self.cfg.gpu_watch,
+                        lambda: snapshot(self.smi, self.env, uuids, self.cfg.gpu_watch.query_timeout_s),
+                        self.root / "gpu_status.json", self.control))
+                    try:
+                        yield
+                    finally:
+                        self.monitor = None
+                    return
+            if not waited:
+                self.control.event("waiting-gpu-lock", state="waiting_gpu", message="another tuning process holds a GPU lock")
+                waited = True
+            timeout = self.cfg.gpu_watch.wait_timeout_s
+            if timeout and time.monotonic() - lock_start >= timeout:
+                raise GPUUnavailable("timed out waiting for selected GPU locks")
+            self.control.wait(min(self.cfg.gpu_watch.poll_s, 1))
+
+    def checkout_env(self, rev, caches):
+        caches.mkdir(parents=True, exist_ok=True)
+        roots = [str(rev.path / rel) for rel in self.cfg.built_pythonpaths]
+        env = dict(self.env, PYTHONPATH=os.pathsep.join([str(rev.path / "python"), *roots]),
+                   TRITON_CACHE_DIR=str(caches / "triton"),
+                   CUDA_CACHE_PATH=str(caches / "cuda"),
+                   TORCH_EXTENSIONS_DIR=str(caches / "torch"),
+                   TORCHINDUCTOR_CACHE_DIR=str(caches / "inductor"),
+                   XDG_CACHE_HOME=str(caches / "xdg"),
+                   TUNE_SOURCE_PYTHON=str(rev.path / "python"),
+                   TUNE_VISIBLE_GPU_COUNT=str(len(self.gpus)),
+                   TUNE_COMPUTE_CAP=ARCH[self.cfg.gpu_product],
+                   TUNE_BUILT_ROOTS=os.pathsep.join(roots))
+        return env
+
+    def frozen_command(self, argv):
+        # A model patch may change its allowed kernel code, never the harness.
+        for arg in argv:
+            if arg.startswith("/"):
+                p = Path(arg)
+                if p in self.frozen_inputs:
+                    self.check_input(p)
+
+    def expand(self, command, rev, out):
+        replacements = {"{python}": str(self.cfg.python), "{project}": str(self.project),
+                        "{worktree}": str(rev.path), "{out}": str(out), "{base_url}": self.base_url,
+                        "{model}": str(self.cfg.model_path), "{config_dir}": str(self.cfg.config_dir)}
+        return [re.sub(r"\{(?:python|project|worktree|out|base_url|model|config_dir)\}", lambda m: replacements[m[0]], arg)
+                for arg in command]
+
+    def _clean(self, rev):
+        if (git(rev.path, "rev-parse", "HEAD").strip() != rev.commit
+                or git(rev.path, "status", "--porcelain", "--untracked-files=no").strip()):
+            raise TuneError(f"tracked source differs from evaluated commit {rev.commit}")
+
+    def prepare(self, rev):
+        caches = self.root / "cache" / rev.id
+        env = self.checkout_env(rev, caches)
+        if (rev.id, rev.commit) not in self.prepared:
+            self._clean(rev)
+            if self.cfg.build:
+                self._run(self.expand(self.cfg.build, rev, caches), rev.path, env, caches / "build.log", "build")
+                for rel in self.cfg.built_pythonpaths:
+                    p = rev.path / rel
+                    if p.resolve() != p or not p.is_dir():
+                        raise TuneError(f"build did not produce a local directory at {p}")
+            self._run([self.cfg.python, "-c", IMPORT_PROBE], rev.path, env, caches / "imports.log", "doctor")
+            self._clean(rev)
+            self.prepared.add((rev.id, rev.commit))
+        return env
+
+    def doctor(self, anchor, preflight):
+        env = self.prepare(anchor)
+        cmds = [
+            ("server", [self.cfg.python, "-m", "sglang.launch_server", "--help"]),
+        ]
+        serving = [w for w in self.cfg.workloads if not w.mlperf]
+        if serving:
+            cmds.append(("bench", [self.cfg.python, "-m", self.cfg.bench_module, "--help"]))
+        if self.cfg.profile.enabled:
+            cmds.extend([("nsys", [self.nsys, "--version"]),
+                         ("nsys-profile", [self.nsys, "profile", "--help"])])
+        for name, argv in cmds:
+            self._run(argv, anchor.path, env, preflight / f"{name}.log", "doctor")
+        matches = lambda name: set(re.findall(r"--[a-z][a-z0-9-]*",
+                                               (preflight / f"{name}.log").read_text(encoding="utf-8")))
+        server_flags = matches("server")
+        required = {"--model-path", "--host", "--port", "--tp-size", *self.cfg.flags}
+        required.update(k for sweep in self.cfg.sweeps.values() for k in sweep)
+        if required - server_flags:
+            raise TuneError(f"pinned server is missing flags: {sorted(required - server_flags)}")
+        required_bench = {"--backend", "--base-url", "--model", "--tokenizer", "--dataset-name",
+                          "--num-prompts", "--max-concurrency", "--request-rate", "--disable-tqdm",
+                          "--seed", "--output-file", "--warmup-requests"}
+        if any(w.dataset is None for w in serving):
+            required_bench |= {"--tokenize-prompt", "--random-input-len",
+                               "--random-output-len", "--random-range-ratio"}
+            if not re.search(r"\brandom-ids\b", (preflight / "bench.log").read_text(encoding="utf-8")):
+                raise TuneError("pinned bench has no random-ids dataset")
+        if any(w.dataset for w in serving):
+            required_bench |= {"--dataset-path", "--sharegpt-output-len"}
+        if any(w.flush_cache for w in serving):
+            required_bench.add("--flush-cache")
+        if serving and required_bench - matches("bench"):
+            raise TuneError(f"bench module missing flags: {sorted(required_bench - matches('bench'))}")
+        if self.cfg.profile.enabled:
+            required_nsys = {"--trace", "--sample", "--cpuctxsw", "--cuda-graph-trace", "--capture-range",
+                             "--capture-range-end", "--trace-fork-before-exec", "--kill", "--output"}
+            if required_nsys - matches("nsys-profile"):
+                raise TuneError(f"nsys missing options: {sorted(required_nsys - matches('nsys-profile'))}")
+        self.specs = {}
+        fingerprint_files = set()
+        for arg in self.expand(self.cfg.build, anchor, preflight):
+            build_input = Path(arg)
+            if build_input.is_absolute() and build_input.is_file() and build_input != self.cfg.python and anchor.path not in build_input.parents:
+                fingerprint_files.add(build_input)
+        for task in self.cfg.tasks:
+            for file in task.files:
+                path = anchor.path / file
+                if not path.is_file() or path.resolve() != path:
+                    raise TuneError(f"kernel task {task.id}: file absent or symlink: {file}")
+            for action in task.manual_actions:
+                if not action.is_file():
+                    raise TuneError(f"kernel task {task.id}: manual action absent: {action}")
+                fingerprint_files.add(action)
+            for command in (task.evaluator, task.ncu_command):
+                for arg in self.expand(command, anchor, preflight):
+                    p = Path(arg)
+                    if p.is_absolute() and p.is_file() and p != self.cfg.python and anchor.path not in p.parents:
+                        fingerprint_files.add(p)
+            if task.shape_spec:
+                raw = task.shape_spec.read_bytes()
+                if len(raw) > 50_000:
+                    raise TuneError(f"kernel task {task.id}: shape spec too large")
+                specs = obj(strict_json(raw.decode("utf-8")), "shape spec", task.shapes, task.shapes)
+                frozen = preflight / f"shapes-{task.id}.json"
+                frozen.write_bytes(raw)
+                self.specs[task.id] = {"data": specs, "path": str(frozen),
+                                       "sha256": hashlib.sha256(raw).hexdigest()}
+        for workload in self.cfg.workloads:
+            if workload.dataset and not workload.dataset.is_file():
+                raise TuneError(f"local ShareGPT dataset not found: {workload.dataset}")
+            if workload.mlperf:
+                fingerprint_files.update(workload.mlperf.inputs)
+                for command in (workload.mlperf.argv, workload.mlperf.confirmation_argv, workload.mlperf.profile_argv):
+                    if command:
+                        expanded = self.expand(command, anchor, preflight)
+                        exe = expanded[0]
+                        if not shutil.which(exe, path=env.get("PATH")):
+                            raise TuneError(f"{workload.id}: LoadGen harness executable not found: {exe}")
+                        for arg in expanded:
+                            p = Path(arg)
+                            if p.is_absolute() and p.is_file() and p != self.cfg.python and anchor.path not in p.parents:
+                                fingerprint_files.add(p)
+        datasets = {w.id: {"path": str(w.dataset), "sha256": digest(w.dataset, self.check)}
+                    for w in serving if w.dataset}
+        self.frozen_inputs = {}
+        for path in sorted(fingerprint_files):
+            if not path.is_file():
+                raise TuneError(f"declared experiment input is missing: {path}")
+            stamp = self.file_stamp(path)
+            sha = digest(path, self.check)
+            if self.file_stamp(path) != stamp:
+                raise TuneError(f"experiment input changed while hashing: {path}")
+            self.frozen_inputs[path] = {**stamp, "sha256": sha}
+        self.model_files = model_files(self.cfg.model_path)
+        write_json(preflight / "model_files.json", self.model_files)
+        packages = strict_json((self.root / "cache" / anchor.id / "imports.log").read_text().splitlines()[-1])
+        signature = {
+            "sglang_commit": anchor.commit, "model_path": str(self.cfg.model_path),
+            "model_config_sha256": digest(self.cfg.model_path / "config.json"),
+            "model_files": self.model_files, "gpus": self.gpus,
+            "datasets": datasets, "nsys_enabled": self.cfg.profile.enabled,
+            "shape_specs": {k: v["sha256"] for k, v in self.specs.items()},
+            "files": {str(p): v for p, v in self.frozen_inputs.items()},
+            "ncu_available": bool(shutil.which(self.ncu, path=self.env.get("PATH"))),
+            "source": str(self.cfg.source_repo), "python": str(self.cfg.python),
+            "versions": {k: v for k, v in packages.items() if k != "sglang"},
+            "nsys_version": (preflight / "nsys.log").read_text().strip() if self.cfg.profile.enabled else None,
+        }
+        write_json(preflight / "inputs.json", signature)
+        self.dataset_digests = datasets
+        self.bench_client = (anchor, env)
+        return signature
+
+    @staticmethod
+    def file_stamp(path):
+        st = path.stat()
+        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "realpath": str(path.resolve())}
+
+    def check_input(self, path):
+        frozen = self.frozen_inputs.get(path)
+        if frozen is None or self.file_stamp(path) != {k: v for k, v in frozen.items() if k != "sha256"}:
+            raise TuneError(f"frozen experiment input was changed: {path}")
+
+    @staticmethod
+    def _available(port):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise TuneError(f"loopback port {port} is not available: {exc}") from exc
+
+    def launch_argv(self, flags):
+        return [str(self.cfg.python), "-m", "sglang.launch_server", "--host", "127.0.0.1",
+                "--port", str(self.cfg.port), "--model-path", str(self.cfg.model_path),
+                "--tp-size", str(self.cfg.gpu_count),
+                *flag_argv(flags)]
+
+    def _api(self, endpoint, body=None, timeout=None):
+        return http(self.base_url + endpoint, body=body, timeout=timeout or self.cfg.timeouts["http"],
+                    local=True, check=self.check)
+
+    @contextmanager
+    def server(self, rev, flags, out, *, capture=False, diagnostic=False):
+        out.mkdir(parents=True, exist_ok=True)
+        env = self.prepare(rev)
+        if model_files(self.cfg.model_path) != self.model_files:
+            raise TuneError("model snapshot files changed after preflight")
+        self.check()
+        self._available(self.cfg.port)
+        self._clean(rev)
+        argv = self.launch_argv(flags)
+        if capture:
+            argv = [self.nsys, "profile", "--trace=cuda,nvtx,osrt" if diagnostic else "--trace=cuda,nvtx",
+                    "--sample=none", "--cpuctxsw=none",
+                    "--trace-fork-before-exec=true", "--cuda-graph-trace=node",
+                    "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "--kill=sigterm",
+                    "--output", str(out / "capture"), *argv]
+        write_json(out / "launch.json", {"argv": argv, "revision": rev.commit, "flags": flags})
+        with process(argv, cwd=rev.path, env=env, log=out / "server.log", track=self.monitor.owners.track) as p:
+            try:
+                expiry = time.monotonic() + self.cfg.timeouts["startup"]
+                while True:
+                    self.check()
+                    if p.poll() is not None:
+                        raise TuneError(f"SGLang exited before readiness: {tail(out / 'server.log')}")
+                    try:
+                        self._api("/health", timeout=2)
+                        if p.poll() is not None:
+                            raise TuneError("launcher exited during readiness probe")
+                        break
+                    except Contaminated:
+                        raise
+                    except TuneError as exc:
+                        if time.monotonic() >= expiry:
+                            raise TuneError(f"SGLang readiness timeout; see {out / 'server.log'}: {exc}") from exc
+                        self.control.wait(0.25, self.check)
+                yield p
+            finally:
+                # Let Nsight stop the profiled target (including children it launched),
+                # before the generic process-group cleanup. Ctrl+C is Nsight's normal shutdown.
+                if capture and p.poll() is None:
+                    try:
+                        p.send_signal(signal.SIGINT)
+                        p.wait(timeout=8)
+                    except (ProcessLookupError, PermissionError, TimeoutExpired):
+                        pass
+        self._clean(rev)
+
+    def parity(self, out):
+        rows = []
+        for idx, prompt in enumerate(self.cfg.parity_prompts):
+            result = strict_json(self._api("/generate", {
+                "text": prompt, "stream": False, "sampling_params": {
+                    "temperature": 0, "max_new_tokens": self.cfg.parity_tokens, "ignore_eos": True,
+                },
+            }).decode("utf-8"))
+            ids = result.get("output_ids") if isinstance(result, dict) else None
+            if (not isinstance(ids, list) or len(ids) != self.cfg.parity_tokens
+                    or any(type(i) is not int or i < 0 for i in ids)):
+                raise TuneError(f"greedy probe {idx} missing full output_ids")
+            rows.append(ids)
+        write_json(out / "parity.json", rows)
+        return rows
+
+    def bench(self, w, out, *, requests=None, warmup=None):
+        anchor, env = self.bench_client  # immutable client even when serving code changes
+        out.mkdir(parents=True, exist_ok=True)
+        n = requests or w.requests
+        argv = [str(self.cfg.python), "-m", self.cfg.bench_module, "--backend", "sglang",
+                "--base-url", self.base_url, "--model", str(self.cfg.model_path),
+                "--tokenizer", str(self.cfg.model_path), "--num-prompts", str(n),
+                "--max-concurrency", str(min(n, w.concurrency)), "--request-rate", str(w.rate),
+                "--seed", str(w.seed), "--warmup-requests", str(w.warmup if warmup is None else warmup),
+                "--disable-tqdm", "--output-file", str(out / "bench.jsonl")]
+        if w.flush_cache:
+            argv.append("--flush-cache")
+        if w.dataset is None:
+            argv += ["--dataset-name", "random-ids", "--tokenize-prompt",
+                     "--random-input-len", str(w.input_len), "--random-output-len", str(w.output_len),
+                     "--random-range-ratio", "1"]
+        else:
+            if digest(w.dataset, self.check) != self.dataset_digests[w.id]["sha256"]:
+                raise TuneError(f"{w.id}: dataset changed after preflight")
+            argv += ["--dataset-name", "sharegpt", "--dataset-path", str(w.dataset),
+                     "--sharegpt-output-len", str(w.output_len)]
+        write_json(out / "client.json", {"argv": argv, "revision": anchor.commit})
+        self._run(argv, anchor.path, {**env, "CUDA_VISIBLE_DEVICES": ""}, out / "bench.log", "bench")
+        self._clean(anchor)
+        sample = serving_sample(out / "bench.jsonl", w, n)
+        write_json(out / "sample.json", sample)
+        return sample
+
+    def mlperf(self, w, out, *, short=False, for_profile=False):
+        w_spec = w.mlperf
+        for p in w_spec.inputs:
+            self.check_input(p)
+        anchor, env = self.bench_client
+        out.mkdir(parents=True, exist_ok=True)
+        cmd = (w_spec.profile_argv or w_spec.confirmation_argv or w_spec.argv) if for_profile else (
+            (w_spec.confirmation_argv or w_spec.argv) if short else w_spec.argv)
+        argv = self.expand(cmd, anchor, out)
+        self.frozen_command(argv)
+        write_json(out / "client.json", {"backend": "mlperf", "argv": argv, "revision": anchor.commit,
+                                         "scenario": w_spec.scenario, "confirmation": short, "profile": for_profile})
+        self._run(argv, anchor.path, {**env, "CUDA_VISIBLE_DEVICES": "", "TUNE_BASE_URL": self.base_url,
+                                     "TUNE_MLPERF_SCENARIO": w_spec.scenario}, out / "mlperf_harness.log", "bench")
+        self._clean(anchor)
+        self.frozen_command(argv)
+        sample = read_mlperf(out, w_spec.scenario, diagnostic=for_profile)
+        for p in w_spec.inputs:
+            self.check_input(p)
+        write_json(out / "sample.json", sample)
+        return sample
+
+    def serving_leg(self, candidate, out, *, short=False):
+        samples = {}
+        # Start a clean server per case to avoid cross-case KV-cache bias.
+        for w in self.cfg.workloads:
+            self.control.event("bench-leg", variant=candidate.name, leg=out.name, workload=w.id)
+            case = out / w.id
+            with self.server(candidate.rev, candidate.flags, case):
+                if w.mlperf:
+                    samples[w.id] = self.mlperf(w, case, short=short)
+                else:
+                    n = min(w.requests, max(w.concurrency, self.cfg.policy.aba_requests)) if short else None
+                    samples[w.id] = self.bench(w, case, requests=n)
+                if w.id == self.cfg.policy.primary:
+                    probe = self.parity(case)
+                self.monitor.barrier(self.ticket)  # Verify before tearing down process ownership.
+        return samples, probe
+
+    def trace(self, candidate, w, patterns, out, *, diagnostic=False):
+        out.mkdir(parents=True, exist_ok=True)
+        with self.server(candidate.rev, candidate.flags, out, capture=True, diagnostic=diagnostic) as p:
+            if not w.mlperf:
+                self.bench(w, out / "warmup",
+                           requests=min(w.requests, max(w.concurrency, self.cfg.profile.warm_requests)))
+            self._api("/start_profile", {"activities": ["CUDA_PROFILER"], "output_dir": str(out)})
+            try:
+                if w.mlperf:
+                    load = self.mlperf(w, out / "load", for_profile=True)
+                else:
+                    n = min(w.requests, max(w.concurrency, self.cfg.profile.requests))
+                    load = self.bench(w, out / "load", requests=n, warmup=0)
+            except (TuneError, OSError) as exc:
+                if isinstance(exc, Contaminated):
+                    raise
+                try:
+                    self._api("/stop_profile", {})
+                except TuneError:
+                    pass  # Preserve the failed workload as the primary error.
+                raise
+            self._api("/stop_profile", {})
+            expiry = time.monotonic() + self.cfg.timeouts["profile"]
+            while True:
+                reports = [f for f in out.glob("capture*.nsys-rep") if f.stat().st_size > 0]
+                if len(reports) == 1:
+                    break
+                if len(reports) > 1 or p.poll() is not None or time.monotonic() >= expiry:
+                    raise TuneError(f"expected one .nsys-rep; check CUDA_PROFILER and {out / 'server.log'}")
+                self.control.wait(0.2, self.check)
+        db = out / "trace.sqlite"
+        self._run([self.nsys, "export", "--type=sqlite", "--output", db, reports[0]], candidate.rev.path,
+                  self.prepare(candidate.rev), out / "export.log", "profile")
+        trace = read_trace(db, patterns, self.cfg.profile.top)
+        trace["load"] = {"workload": w.id, "backend": "mlperf" if w.mlperf else "serving",
+                         "completed": load["completed"]}
+        if w.mlperf:
+            trace["load"]["loadgen_validity_instrumented"] = load["validity"]
+        write_json(out / "trace.json", trace)
+        return trace
+
+    def evaluate_kernel(self, revision, task, out):
+        out.mkdir(parents=True, exist_ok=True)
+        env = self.prepare(revision)
+        self.check()
+        env.update(TUNE_RESULT_PATH=str(out / "kernel.json"), **self.task_env(revision, task))
+        argv = self.expand(task.evaluator, revision, out)
+        self.frozen_command(argv)
+        self._run(argv, revision.path, env, out / "evaluator.log", "kernel")
+        self.frozen_command(argv)
+        self._clean(revision)
+        return kernel_sample(out / "kernel.json", revision.commit, task)
+
+    def profile_kernel(self, revision, task, out):
+        out.mkdir(parents=True, exist_ok=True)
+        if not task.ncu_command or not shutil.which(self.ncu, path=self.env.get("PATH")):
+            raise TuneError("ncu or task.ncu_command not configured")
+        env = self.prepare(revision)
+        env.update(self.task_env(revision, task))
+        self.check()
+        cmd = [self.ncu, "--target-processes", "all", "--kernel-name-base", "demangled",
+               "--kernel-name", f"regex:{task.ncu_kernel_regex}", "--launch-count", "2",
+               "--section", "SpeedOfLight", "--section", "MemoryWorkloadAnalysis",
+               "--section", "Occupancy", "--section", "SchedulerStats", "--csv", "--page", "details",
+               "--export", str(out / "kernel"),
+               "--log-file", str(out / "ncu.csv"), *self.expand(task.ncu_command, revision, out)]
+        write_json(out / "command.json", {"argv": cmd, "revision": revision.commit})
+        self.frozen_command(cmd)
+        self._run(cmd, revision.path, env, out / "ncu.log", "ncu")
+        self.frozen_command(cmd)
+        self._clean(revision)
+        focused = ncu_focus(out / "ncu.csv")
+        if not focused:
+            raise TuneError(f"NCU returned no matching counters, inspect {out}")
+        write_json(out / "counters.json", focused)
+        return focused
+
+    def task_env(self, revision, task):
+        env = {"TUNE_REVISION": revision.commit, "TUNE_TASK": task.id,
+               "TUNE_SHAPES": canonical(task.shapes), "TUNE_WORKTREE": str(revision.path)}
+        if task.id in self.specs:
+            spec = self.specs[task.id]
+            if digest(Path(spec["path"])) != spec["sha256"]:
+                raise TuneError(f"frozen shape contract changed: {task.id}")
+            env["TUNE_SHAPE_SPEC"] = spec["path"]
+        return env

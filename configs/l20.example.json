@@ -1,0 +1,142 @@
+{
+  "source_repo": "/srv/src/sglang",
+  "source_commit": "0189f41c30ede088a040a711a384f3024b8d7af5",
+  "python": "/srv/venvs/sglang-v058/bin/python",
+  "model_path": "/srv/models/Qwen2.5-7B-Instruct",
+  "gpu_product": "L20",
+  "port": 30000,
+  "bench_module": "sglang.bench_serving",
+  "flags": {
+    "--attention-backend": "triton",
+    "--dtype": "bfloat16"
+  },
+  "sweeps": {
+    "prefill_2048": {
+      "--chunked-prefill-size": 2048
+    },
+    "prefill_4096": {
+      "--chunked-prefill-size": 4096
+    },
+    "running_cap": {
+      "--max-running-requests": 64
+    },
+    "flashinfer_decode": {
+      "--decode-attention-backend": "flashinfer"
+    }
+  },
+  "workloads": [
+    {
+      "id": "decode",
+      "role": "decode",
+      "requests": 256,
+      "input_len": 1024,
+      "output_len": 128,
+      "concurrency": 32,
+      "rate": "inf",
+      "seed": 42,
+      "warmup": 12,
+      "flush_cache": true
+    },
+    {
+      "id": "prefill",
+      "role": "prefill",
+      "requests": 200,
+      "input_len": 3072,
+      "output_len": 16,
+      "concurrency": 24,
+      "rate": "inf",
+      "seed": 101,
+      "warmup": 12,
+      "flush_cache": true
+    }
+  ],
+  "parity_prompts": [
+    "The capital of France is",
+    "请用一句话解释矩阵乘法。",
+    "Write a Python function that adds two integers."
+  ],
+  "parity_tokens": 16,
+  "policy": {
+    "primary": "decode",
+    "objective": "output_throughput",
+    "min_gain_pct": 1,
+    "max_regression_pct": {
+      "p99_ttft_ms": 5,
+      "p99_tpot_ms": 5
+    },
+    "max_noise_pct": 5,
+    "blocks": 1,
+    "final_blocks": 2,
+    "max_trials": 7,
+    "config_trials": 4,
+    "patience": 4,
+    "aba_requests": 96
+  },
+  "profile": {
+    "enabled": true,
+    "workloads": [
+      "decode",
+      "prefill"
+    ],
+    "requests": 96,
+    "warm_requests": 32,
+    "min_share_pct": 2,
+    "min_headroom_pct": 0.5,
+    "min_calls": 8,
+    "diagnose_rejections": true,
+    "reprofile_each_round": true
+  },
+  "tasks": [
+    {
+      "id": "triton-gqa-decode",
+      "kernel_regex": "_fwd_grouped_kernel_stage1",
+      "required_flags": {
+        "--attention-backend": "triton",
+        "--decode-attention-backend": null
+      },
+      "files": [
+        "python/sglang/srt/layers/attention/triton_ops/decode_attention.py"
+      ],
+      "shape_spec": "qwen25-gqa-shapes.json",
+      "shapes": {
+        "bs1-tail": 0.1,
+        "bs8-ragged": 0.2,
+        "bs16-main": 0.3,
+        "bs32-long": 0.4
+      },
+      "evaluator": [
+        "{python}",
+        "{project}/sglang_tune/evaluators/triton_decode.py"
+      ],
+      "ncu_command": [
+        "{python}",
+        "{project}/sglang_tune/evaluators/triton_decode.py",
+        "--profile-shape",
+        "bs16-main"
+      ],
+      "min_gain_pct": 3,
+      "max_shape_regression_pct": 3,
+      "max_attempts": 3,
+      "expected_speedup": 1.35,
+      "manual_actions": [
+        "actions/gqa-tile64-v0.5.8.json"
+      ]
+    }
+  ],
+  "llm": {
+    "provider": "off"
+  },
+  "output_dir": "../runs",
+  "gpu_count": 1,
+  "gpu_watch": {
+    "poll_s": 1,
+    "clean_polls": 3,
+    "wait_timeout_s": 0,
+    "max_retries": 0
+  },
+  "knowledge": {
+    "directory": "../runs/knowledge",
+    "refresh_on_run": false,
+    "learn": true
+  }
+}

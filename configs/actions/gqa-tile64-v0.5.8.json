@@ -1,0 +1,22 @@
+{
+  "kind": "patch",
+  "hypothesis": "For Qwen2.5-style GQA decode, a 64-token KV tile may reduce loop overhead versus 32; reject if occupancy or tail shapes regress.",
+  "trace_marker": "tune_tile64",
+  "edits": [
+    {
+      "path": "python/sglang/srt/layers/attention/triton_ops/decode_attention.py",
+      "old": "def _fwd_grouped_kernel_stage1(",
+      "new": "def _fwd_grouped_kernel_stage1_tune_tile64("
+    },
+    {
+      "path": "python/sglang/srt/layers/attention/triton_ops/decode_attention.py",
+      "old": "_fwd_grouped_kernel_stage1[grid](",
+      "new": "_fwd_grouped_kernel_stage1_tune_tile64[grid]("
+    },
+    {
+      "path": "python/sglang/srt/layers/attention/triton_ops/decode_attention.py",
+      "old": "    xai_temperature_len=-1,\n):\n    BLOCK = 32\n    Lk = k_buffer.shape[-1]",
+      "new": "    xai_temperature_len=-1,\n):\n    BLOCK = 64\n    Lk = k_buffer.shape[-1]"
+    }
+  ]
+}

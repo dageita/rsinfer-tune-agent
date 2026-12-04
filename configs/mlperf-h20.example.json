@@ -1,0 +1,109 @@
+{
+  "source_repo": "/srv/src/sglang",
+  "source_commit": "0189f41c30ede088a040a711a384f3024b8d7af5",
+  "python": "/srv/venvs/sglang-v058/bin/python",
+  "model_path": "/srv/models/Qwen2.5-7B-Instruct",
+  "gpu_product": "H20",
+  "port": 30000,
+  "bench_module": "sglang.bench_serving",
+  "flags": {
+    "--attention-backend": "triton",
+    "--dtype": "bfloat16"
+  },
+  "sweeps": {
+    "prefill_2048": {
+      "--chunked-prefill-size": 2048
+    },
+    "prefill_4096": {
+      "--chunked-prefill-size": 4096
+    },
+    "running_cap": {
+      "--max-running-requests": 128
+    },
+    "flashinfer_decode": {
+      "--decode-attention-backend": "flashinfer"
+    }
+  },
+  "workloads": [
+    {
+      "id": "mlperf-server",
+      "role": "mixed",
+      "mlperf": {
+        "scenario": "Server",
+        "argv": [
+          "{python}",
+          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "--base-url",
+          "{base_url}",
+          "--out",
+          "{out}",
+          "--prompts",
+          "{config_dir}/mlperf-prompts.example.json",
+          "--scenario",
+          "Server",
+          "--qps",
+          "8",
+          "--duration-ms",
+          "15000",
+          "--queries",
+          "256"
+        ],
+        "inputs": [
+          "mlperf-prompts.example.json"
+        ]
+      }
+    }
+  ],
+  "parity_prompts": [
+    "The capital of France is",
+    "请用一句话解释矩阵乘法。",
+    "Write a Python function that adds two integers."
+  ],
+  "parity_tokens": 16,
+  "policy": {
+    "primary": "mlperf-server",
+    "objective": "mlperf_p99_tpot_ms",
+    "min_gain_pct": 1,
+    "max_regression_pct": {
+      "mlperf_p99_ttft_ms": 5,
+      "mlperf_p99_tpot_ms": 5
+    },
+    "max_noise_pct": 5,
+    "blocks": 1,
+    "final_blocks": 2,
+    "max_trials": 7,
+    "config_trials": 4,
+    "patience": 4,
+    "aba_requests": 96
+  },
+  "profile": {
+    "enabled": true,
+    "workloads": [
+      "mlperf-server"
+    ],
+    "requests": 96,
+    "warm_requests": 32,
+    "min_share_pct": 2,
+    "min_headroom_pct": 0.5,
+    "min_calls": 8,
+    "diagnose_rejections": true,
+    "reprofile_each_round": true
+  },
+  "tasks": [],
+  "llm": {
+    "provider": "off"
+  },
+  "output_dir": "../runs",
+  "gpu_count": 1,
+  "gpu_watch": {
+    "poll_s": 1,
+    "clean_polls": 3,
+    "wait_timeout_s": 0,
+    "max_retries": 0
+  },
+  "knowledge": {
+    "directory": "../runs/knowledge",
+    "refresh_on_run": false,
+    "learn": true
+  }
+}

@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import knowledge
+from .common import TuneError, strict_json, write_json
+from .config import Config
+from .control import Control, Paused, lease
+from .gpu import GPUUnavailable
+from .profile import read_trace
+from .runner import Runner
+from .source import Sources
+from .workflow import Campaign
+
+PROJECT = Path(__file__).resolve().parents[1]
+
+
+def engine_fingerprint():
+    sha = hashlib.sha256()
+    for p in sorted(Path(__file__).parent.rglob("*.py")):
+        sha.update(str(p.relative_to(PROJECT)).encode() + b"\0" + p.read_bytes() + b"\0")
+    return sha.hexdigest()
+
+
+@contextmanager
+def community_refresh(cfg, root):
+    stop = threading.Event()
+    worker = None
+    if cfg.knowledge.refresh_on_run:
+        def check():
+            if stop.is_set():
+                raise Paused()
+        def loop():
+            while not stop.is_set():
+                try:
+                    result = knowledge.sync(cfg.knowledge.directory, check=check)
+                    write_json(root / "knowledge_sync.json", result)
+                except Paused:
+                    return
+                except (TuneError, OSError) as error:
+                    write_json(root / "knowledge_sync.json", {"error": str(error)})
+                stop.wait(900)
+        worker = threading.Thread(target=loop, name="tune-knowledge", daemon=True)
+        worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if worker:
+            worker.join(timeout=2)
+
+
+def execute(args):
+    resumed = args.mode == "resume"
+    if resumed:
+        root = args.run_dir.resolve()
+        meta = strict_json((root / "run_meta.json").read_bytes())
+        origin = root / "input_config.json"
+        raw = origin.read_bytes()
+        if (meta.get("format") != Campaign.VERSION or meta.get("kind") != "run"
+                or hashlib.sha256(raw).hexdigest() != meta.get("config_sha256")):
+            raise TuneError("this is not an intact V2 run/config snapshot")
+        if meta.get("engine_sha256") != engine_fingerprint():
+            raise TuneError("resume requires the same framework code used to create this run")
+        cfg = Config.load(origin, base_dir=meta["config_directory"])
+    else:
+        origin = args.config.resolve()
+        raw = origin.read_bytes()
+        cfg = Config.load(origin)
+        cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        root = Path(tempfile.mkdtemp(prefix=f"{args.mode}-{cfg.gpu_product}-{stamp}-", dir=cfg.output_dir))
+        (root / "input_config.json").write_bytes(raw)
+        write_json(root / "run_meta.json", {"format": Campaign.VERSION, "kind": args.mode,
+            "config_directory": str(origin.parent), "config_sha256": hashlib.sha256(raw).hexdigest(),
+            "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product})
+    print(f"Run artifacts: {root}", flush=True)
+    with lease(root / ".run.lock"):
+        checkpoint = root / "checkpoint.json"
+        if resumed and checkpoint.is_file() and strict_json(checkpoint.read_bytes()).get("stage") == "complete":
+            print(f"Run already completed. See {root / 'report.md'}")
+            return
+        control = Control(root, getattr(args, "stop_event", None))
+        runner = Runner(cfg, PROJECT, root, control)
+        sources = None
+        try:
+            for task in cfg.tasks:
+                if task.manual_actions and not cfg.profile.enabled:
+                    raise TuneError("manual kernel candidates also require serving profile engagement")
+            if cfg.llm.allow_patches and (not args.allow_model_code or not cfg.tasks or not cfg.profile.enabled):
+                raise TuneError("model source edits need --allow-model-code, tasks and enabled profiling")
+            if cfg.llm.allow_patches and os.getuid() == 0:
+                raise TuneError("do not run model-generated GPU code as root")
+            pinned = ()
+            if resumed and (root / "gpus.json").is_file():
+                pinned = tuple(d["uuid"] for d in strict_json((root / "gpus.json").read_bytes()))
+            with runner.gpu_reservation(pinned):
+                try:
+                    control.check()
+                    sources = Sources(cfg, root)
+                    sig, out = runner.guarded("preflight", root / "preflight", lambda d: runner.doctor(sources.base, d))
+                    write_json(root / "doctor.json", {"commit": sources.base.commit, "gpus": sig["gpus"],
+                                                     "preflight_dir": str(out)})
+                    if args.mode != "doctor":
+                        # Freeze model/context data before launching optional network refresh.
+                        campaign = Campaign(cfg, sources, runner, root, sig)
+                        with community_refresh(cfg, root):
+                            campaign.run()
+                    else:
+                        control.event("preflight-passed", state="completed", message="no ranking or benchmark was run")
+                finally:
+                    if sources:
+                        errors = sources.close()
+                        if errors:
+                            write_json(root / "cleanup_errors.json", errors)
+        except (KeyboardInterrupt, GPUUnavailable) as exc:
+            control.event("paused", state="paused", message=str(exc) or "interrupted")
+            print(f"Resume: python3 -m sglang_tune resume {str(root)!r}", file=sys.stderr, flush=True)
+            raise
+        except (TuneError, OSError, ValueError) as exc:
+            control.event("failed", state="failed", message=str(exc))
+            write_json(root / "failed.json", {"error": str(exc)})
+            raise
+
+
+def is_active(root):
+    p = root / ".run.lock"
+    if not p.is_file():
+        return False
+    with p.open("r") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def request_stop(root):
+    status = strict_json((root / "status.json").read_bytes())
+    if not is_active(root) or status["state"] in ("completed", "failed", "paused"):
+        raise TuneError("no active controller for this workspace")
+    session = status["session"]
+    if not isinstance(session, str) or len(session) != 32 or any(c not in "0123456789abcdef" for c in session):
+        raise TuneError("invalid controller session ID")
+    (root / f"stop-{session}.request").touch()
+    print("Stop requested; the worker will interrupt its own tools and keep the checkpoint.")
+
+
+def show_status(root, watch, event):
+    if not (root / "status.json").is_file():
+        raise TuneError(f"no run status in {root}")
+    previous = None
+    while True:
+        state = strict_json((root / "status.json").read_bytes())
+        active = is_active(root)
+        gpu = knowledge.read_optional(root / "gpu_status.json", {})
+        checkpoint = knowledge.read_optional(root / "checkpoint.json", {})
+        summary = {"run": str(root), **state, "active": active,
+                   "checkpoint_stage": checkpoint.get("stage"),
+                   "gpu": {k: gpu[k] for k in ("state", "foreign", "error") if k in gpu},
+                   "last_gpu_sample": gpu.get("sampled_at")}
+        # Don't spam a terminal just because the heartbeat timestamp advanced.
+        key = {k: v for k, v in summary.items() if k != "last_gpu_sample"}
+        if key != previous or not watch:
+            print(json.dumps(summary, ensure_ascii=False), flush=True)
+            previous = key
+        if not watch or not active or state["state"] in ("failed", "paused", "completed"):
+            break
+        if event.wait(0.5):
+            break
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="sglang-tune", description="Resumable SGLang tuning on L20/H20")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("doctor", "run", "resume"):
+        command = modes.add_parser(mode)
+        command.add_argument("run_dir" if mode == "resume" else "config", type=Path)
+        command.add_argument("--allow-model-code", action="store_true",
+                             help="allow model-authored patches only on a disposable dedicated worker")
+    status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
+    status.add_argument("run_dir", type=Path)
+    status.add_argument("--watch", action="store_true")
+    stop = modes.add_parser("stop", help="request cooperative stop, retaining a resumable checkpoint")
+    stop.add_argument("run_dir", type=Path)
+    kb = modes.add_parser("knowledge", help="refresh public repository metadata; never executes community code")
+    kb.add_argument("action", choices=("sync", "watch"))
+    kb.add_argument("directory", type=Path)
+    trace = modes.add_parser("analyze-trace", help="summarize exported Nsight SQLite, no GPU needed")
+    trace.add_argument("sqlite", type=Path)
+    trace.add_argument("--top", type=int, default=20, choices=range(1, 101), metavar="1..100")
+    args = parser.parse_args(argv)
+    args.stop_event = threading.Event()
+    previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+
+    def terminate(_signum, _frame):
+        args.stop_event.set()
+
+    for sig in previous:
+        signal.signal(sig, terminate)
+    try:
+        if args.mode == "status":
+            show_status(args.run_dir.resolve(), args.watch, args.stop_event)
+        elif args.mode == "stop":
+            request_stop(args.run_dir.resolve())
+        elif args.mode == "analyze-trace":
+            print(json.dumps(read_trace(args.sqlite, top=args.top), indent=2, ensure_ascii=False))
+        elif args.mode == "knowledge":
+            def check():
+                if args.stop_event.is_set():
+                    raise Paused()
+            while True:
+                result = knowledge.sync(args.directory.resolve(), check=check)
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+                if args.action == "sync" or args.stop_event.wait(900):
+                    return int(bool(result["failed"])) if args.action == "sync" else 0
+        else:
+            execute(args)
+        return 0
+    except (TuneError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)

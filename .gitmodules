@@ -1,0 +1,4 @@
+[submodule "rsinfer"]
+	path = third_party/RSInfer
+	url = https://github.com/open-agent-infra/RSInfer.git
+	branch = master

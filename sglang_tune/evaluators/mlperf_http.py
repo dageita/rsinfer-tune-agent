@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small LoadGen SUT/QSL adapter for a live SGLang /generate endpoint.
+"""Small LoadGen SUT/QSL adapter for a live RSInfer or SGLang endpoint.
 
 For regression testing only. Use an independently pinned benchmark harness and
 official accuracy/compliance checks for an MLPerf submission.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import SimpleQueue
@@ -33,7 +34,7 @@ def complete(base_url, prompt, tokens, timeout, first):
             count = item.get("meta_info", {}).get("completion_tokens", 0)
             if type(count) is not int or count < last or count > tokens:
                 raise RuntimeError("invalid completion token count in SGLang stream")
-            if count and not last:
+            if count and not last and first:
                 first()
             last = count
     if not done or last != tokens:
@@ -67,6 +68,21 @@ def main():
         import mlperf_loadgen as lg
     except ImportError:
         parser.error("install a pinned MLCommons LoadGen Python build in the target environment")
+    backend = os.environ.get("TUNE_ENGINE", "sglang")
+    if backend == "rsinfer":
+        if __package__:
+            from .rsinfer_http import streamed_completion
+        else:
+            from rsinfer_http import streamed_completion
+        model = os.environ["TUNE_SERVED_MODEL"]
+        ident = os.environ["TUNE_ENGINE_IDENTITY"]
+        def infer(prompt, first):
+            return streamed_completion(args.base_url, model, ident, prompt, args.tokens, args.timeout, first)["output"]
+    elif backend == "sglang":
+        def infer(prompt, first):
+            return complete(args.base_url, prompt, args.tokens, args.timeout, first)
+    else:
+        parser.error("unknown tuning backend")
     prompts = json.loads(args.prompts.read_text(encoding="utf-8"))
     if not isinstance(prompts, list) or len(prompts) < 2 or any(not isinstance(x, str) or not x for x in prompts):
         parser.error("prompts must contain at least two nonempty strings")
@@ -96,8 +112,7 @@ def main():
 
         count = 0
         try:
-            count = complete(args.base_url, prompts[index], args.tokens, args.timeout,
-                             first if args.scenario == "Server" else lambda: None)
+            count = infer(prompts[index], first if args.scenario == "Server" else None)
         except Exception as error:
             errors.put(str(error))
             # Fail after draining LoadGen, not while holding outstanding callbacks.
@@ -106,7 +121,11 @@ def main():
         finally:
             lg.QuerySamplesComplete([lg.QuerySampleResponse(ident, 0, 0, count)])
 
+    # Warm the actual SUT outside LoadGen's timed interval. The runner keeps the
+    # whole child under its contamination guard, including these requests.
     with ThreadPoolExecutor(max_workers=args.clients) as pool:
+        if backend == "rsinfer":
+            list(pool.map(lambda p: infer(p, None), prompts[:args.clients]))
         def issue(samples):
             for sample in samples:
                 pool.submit(handle, sample.id, sample.index)
@@ -119,7 +138,7 @@ def main():
             lg.DestroyQSL(qsl)
             lg.DestroySUT(sut)
     if not errors.empty():
-        raise SystemExit("SGLang benchmark requests failed: " + errors.get())
+        raise SystemExit("benchmark requests failed: " + errors.get())
 
 
 if __name__ == "__main__":

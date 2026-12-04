@@ -84,6 +84,9 @@ def model_files(root):
 
 
 class Runner:
+    engine_dir = "python"
+    import_probe = IMPORT_PROBE
+
     def __init__(self, cfg, project, root, control=None):
         self.cfg, self.project, self.root = cfg, project, root
         self.base_url = f"http://127.0.0.1:{cfg.port}"
@@ -97,6 +100,7 @@ class Runner:
         self.env = {k: v for k, v in os.environ.items() if
                     k in {"HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR",
                           "CUDA_HOME", "CUDA_PATH", "CC", "CXX", "CMAKE_PREFIX_PATH",
+                          "CPATH", "LIBRARY_PATH", "TRITON_PTXAS_PATH",
                           "LD_LIBRARY_PATH", "HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE"}
                     or k.startswith("LC_")}
         self.env.pop(cfg.llm.key_env, None)
@@ -169,6 +173,7 @@ class Runner:
                   self.root, self.env, log, "doctor")
         inv = [dict(zip(GPU_FIELDS.split(","), [x.strip() for x in row]))
                for row in csv.reader(io.StringIO(log.read_text(encoding="utf-8"))) if len(row) == 7]
+        self.inventory = sorted(inv, key=lambda d: d["pci.bus_id"].lower())
         by_key = {d[k]: d for d in inv for k in ("index", "uuid")}
         allowed = {d["uuid"] for d in inv}
         inherited_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -256,13 +261,13 @@ class Runner:
     def checkout_env(self, rev, caches):
         caches.mkdir(parents=True, exist_ok=True)
         roots = [str(rev.path / rel) for rel in self.cfg.built_pythonpaths]
-        env = dict(self.env, PYTHONPATH=os.pathsep.join([str(rev.path / "python"), *roots]),
+        env = dict(self.env, PYTHONPATH=os.pathsep.join([str(rev.path / self.engine_dir), *roots]),
                    TRITON_CACHE_DIR=str(caches / "triton"),
                    CUDA_CACHE_PATH=str(caches / "cuda"),
                    TORCH_EXTENSIONS_DIR=str(caches / "torch"),
                    TORCHINDUCTOR_CACHE_DIR=str(caches / "inductor"),
                    XDG_CACHE_HOME=str(caches / "xdg"),
-                   TUNE_SOURCE_PYTHON=str(rev.path / "python"),
+                   TUNE_SOURCE_PYTHON=str(rev.path / self.engine_dir),
                    TUNE_VISIBLE_GPU_COUNT=str(len(self.gpus)),
                    TUNE_COMPUTE_CAP=ARCH[self.cfg.gpu_product],
                    TUNE_BUILT_ROOTS=os.pathsep.join(roots))
@@ -299,13 +304,12 @@ class Runner:
                     p = rev.path / rel
                     if p.resolve() != p or not p.is_dir():
                         raise TuneError(f"build did not produce a local directory at {p}")
-            self._run([self.cfg.python, "-c", IMPORT_PROBE], rev.path, env, caches / "imports.log", "doctor")
+            self._run([self.cfg.python, "-c", self.import_probe], rev.path, env, caches / "imports.log", "doctor")
             self._clean(rev)
             self.prepared.add((rev.id, rev.commit))
         return env
 
-    def doctor(self, anchor, preflight):
-        env = self.prepare(anchor)
+    def doctor_engine(self, anchor, env, preflight):
         cmds = [
             ("server", [self.cfg.python, "-m", "sglang.launch_server", "--help"]),
         ]
@@ -343,6 +347,12 @@ class Runner:
                              "--capture-range-end", "--trace-fork-before-exec", "--kill", "--output"}
             if required_nsys - matches("nsys-profile"):
                 raise TuneError(f"nsys missing options: {sorted(required_nsys - matches('nsys-profile'))}")
+        return {}
+
+    def doctor(self, anchor, preflight):
+        env = self.prepare(anchor)
+        engine_info = self.doctor_engine(anchor, env, preflight)
+        serving = [w for w in self.cfg.workloads if not w.mlperf]
         self.specs = {}
         fingerprint_files = set()
         for arg in self.expand(self.cfg.build, anchor, preflight):
@@ -375,6 +385,8 @@ class Runner:
         for workload in self.cfg.workloads:
             if workload.dataset and not workload.dataset.is_file():
                 raise TuneError(f"local ShareGPT dataset not found: {workload.dataset}")
+            if workload.prompts:
+                fingerprint_files.add(workload.prompts)
             if workload.mlperf:
                 fingerprint_files.update(workload.mlperf.inputs)
                 for command in (workload.mlperf.argv, workload.mlperf.confirmation_argv, workload.mlperf.profile_argv):
@@ -402,7 +414,8 @@ class Runner:
         write_json(preflight / "model_files.json", self.model_files)
         packages = strict_json((self.root / "cache" / anchor.id / "imports.log").read_text().splitlines()[-1])
         signature = {
-            "sglang_commit": anchor.commit, "model_path": str(self.cfg.model_path),
+            "engine": self.cfg.engine, "engine_info": engine_info,
+            "source_commit": anchor.commit, "model_path": str(self.cfg.model_path),
             "model_config_sha256": digest(self.cfg.model_path / "config.json"),
             "model_files": self.model_files, "gpus": self.gpus,
             "datasets": datasets, "nsys_enabled": self.cfg.profile.enabled,
@@ -410,7 +423,7 @@ class Runner:
             "files": {str(p): v for p, v in self.frozen_inputs.items()},
             "ncu_available": bool(shutil.which(self.ncu, path=self.env.get("PATH"))),
             "source": str(self.cfg.source_repo), "python": str(self.cfg.python),
-            "versions": {k: v for k, v in packages.items() if k != "sglang"},
+            "versions": {k: v for k, v in packages.items() if k not in {"sglang", "engine_source"}},
             "nsys_version": (preflight / "nsys.log").read_text().strip() if self.cfg.profile.enabled else None,
         }
         write_json(preflight / "inputs.json", signature)
@@ -436,6 +449,15 @@ class Runner:
                 s.bind(("127.0.0.1", port))
             except OSError as exc:
                 raise TuneError(f"loopback port {port} is not available: {exc}") from exc
+
+    def effective_flags(self, flags):
+        return {k: v for k, v in flags.items() if v is not False and v is not None}
+
+    def delivery_argv(self, flags):
+        return self.launch_argv(flags)
+
+    def delivery_checks(self):
+        return ""
 
     def launch_argv(self, flags):
         return [str(self.cfg.python), "-m", "sglang.launch_server", "--host", "127.0.0.1",
@@ -538,6 +560,9 @@ class Runner:
         write_json(out / "sample.json", sample)
         return sample
 
+    def mlperf_environment(self):
+        return {"TUNE_ENGINE": "sglang"}
+
     def mlperf(self, w, out, *, short=False, for_profile=False):
         w_spec = w.mlperf
         for p in w_spec.inputs:
@@ -551,7 +576,7 @@ class Runner:
         write_json(out / "client.json", {"backend": "mlperf", "argv": argv, "revision": anchor.commit,
                                          "scenario": w_spec.scenario, "confirmation": short, "profile": for_profile})
         self._run(argv, anchor.path, {**env, "CUDA_VISIBLE_DEVICES": "", "TUNE_BASE_URL": self.base_url,
-                                     "TUNE_MLPERF_SCENARIO": w_spec.scenario}, out / "mlperf_harness.log", "bench")
+                                     "TUNE_MLPERF_SCENARIO": w_spec.scenario, **self.mlperf_environment()}, out / "mlperf_harness.log", "bench")
         self._clean(anchor)
         self.frozen_command(argv)
         sample = read_mlperf(out, w_spec.scenario, diagnostic=for_profile)

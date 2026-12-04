@@ -70,16 +70,39 @@ def relative(value):
     return value
 
 
-def editable(value):
+def editable(value, engine="sglang"):
     value = relative(value)
-    if not value.startswith(("python/sglang/srt/layers/", "python/sglang/jit_kernel/", "sgl-kernel/")):
+    prefixes = ("engine/kernels/",) if engine == "rsinfer" else (
+        "python/sglang/srt/layers/", "python/sglang/jit_kernel/", "sgl-kernel/")
+    if not value.startswith(prefixes):
         raise TuneError(f"not an editable kernel source path: {value}")
     if PurePosixPath(value).suffix not in {".py", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp"}:
         raise TuneError(f"not a supported kernel source extension: {value}")
     return value
 
 
-def flag_map(value, label, *, mutable=False):
+RSINFER_KEYS = {
+    "sched.overlap", "sched.overlap_lead_s", "sched.max_batch", "sched.token_budget",
+    "alloc.radix_cache", "plan.graph_buckets", "plan.graph_memory_bytes",
+}
+
+
+def flag_map(value, label, *, mutable=False, engine="sglang"):
+    if engine == "rsinfer":
+        for name, value_ in obj(value, label, RSINFER_KEYS).items():
+            if name in ("sched.overlap", "alloc.radix_cache"):
+                boolean(value_, name)
+            elif name == "plan.graph_buckets":
+                items = seq(value_, name, maximum=128)
+                for item in items:
+                    _int(item, name, 1, 1024)
+                if sorted(set(items)) != items:
+                    raise TuneError("graph buckets must be unique and ascending")
+            elif name == "sched.overlap_lead_s":
+                _lim(value_, name, high=10)
+            else:
+                _int(value_, name, 1, 2**44 if name == "plan.graph_memory_bytes" else 2**20)
+        return dict(value)
     for flag, setting in obj(value, label).items():
         if not re.fullmatch(r"--[a-z][a-z0-9-]*", flag) or flag in OWNED_FLAGS:
             raise TuneError(f"{label}: prohibited flag {flag!r}")
@@ -152,13 +175,18 @@ class Workload:
     flush_cache: bool
     slo: dict
     mlperf: MLPerf | None = None
+    prompts: Path | None = None
 
     @classmethod
-    def parse(cls, raw, base):
+    def parse(cls, raw, base, engine="sglang"):
         obj(raw, "workload", ("id", "role", "requests", "concurrency", "rate", "seed",
                              "input_len", "output_len", "sharegpt_path", "warmup", "flush_cache",
-                             "slo", "mlperf"), ("id",))
+                             "slo", "mlperf", "prompts_path"), ("id",))
         mlperf = MLPerf.parse(raw["mlperf"], base) if "mlperf" in raw else None
+        if engine == "rsinfer" and ("sharegpt_path" in raw or raw.get("flush_cache", False)):
+            raise TuneError("RSInfer uses prompts_path (JSON strings) and independent cold legs, not SGLang cache flush")
+        if "prompts_path" in raw and (engine != "rsinfer" or mlperf):
+            raise TuneError("prompts_path is for RSInfer serving, not for LoadGen or SGLang")
         if mlperf is None:
             obj(raw, "serving workload", required=("requests", "concurrency", "output_len"))
         requests = _int(raw.get("requests", 64), "requests", 2, 1_000_000)
@@ -174,9 +202,10 @@ class Workload:
                    _int(raw.get("output_len", 128), "output_len", 2, 2**20),
                    _p(base, raw["sharegpt_path"]) if "sharegpt_path" in raw else None,
                    _int(raw.get("warmup", 8), "warmup", 1, 1024),
-                   boolean(raw.get("flush_cache", True), "flush_cache"),
+                   boolean(raw.get("flush_cache", engine == "sglang"), "flush_cache"),
                    _metrics(raw.get("slo", {}), "slo", low=1e-6,
-                            metrics=MLPERF_METRICS if mlperf else METRICS), mlperf)
+                            metrics=MLPERF_METRICS if mlperf else METRICS), mlperf,
+                   _p(base, raw["prompts_path"]) if "prompts_path" in raw else None)
 
 
 @dataclass(frozen=True)
@@ -343,12 +372,18 @@ class Task:
     ncu_kernel_regex: str
     manual_actions: tuple
     shape_spec: Path | None
+    unit: str | None = None
 
     @classmethod
-    def parse(cls, raw, base):
+    def parse(cls, raw, base, engine="sglang"):
         obj(raw, "kernel task", cls.__dataclass_fields__,
             ("id", "kernel_regex", "files", "evaluator", "shapes"))
-        files = tuple(editable(x) for x in seq(raw["files"], "files", minimum=1, maximum=8))
+        files = tuple(editable(x, engine) for x in seq(raw["files"], "files", minimum=1, maximum=8))
+        unit = raw.get("unit")
+        if engine == "rsinfer" and (not isinstance(unit, str) or not re.fullmatch(r"kernels\.[a-zA-Z0-9_.]+", unit)):
+            raise TuneError("RSInfer kernel task requires its declared kernels.* Unit id")
+        if engine != "rsinfer" and unit is not None:
+            raise TuneError("unit is an RSInfer kernel task field")
         _distinct(files, "editable files")
         regex = _regex(raw["kernel_regex"], "kernel_regex")
         shapes = {slug(k, "shape id"): _lim(v, "shape weight", low=1e-6, high=1e6)
@@ -356,7 +391,7 @@ class Task:
         if not 1 <= len(shapes) <= 64:
             raise TuneError("kernel task needs 1–64 weighted shapes")
         return cls(slug(raw["id"]), regex, files, _argv(raw["evaluator"], "evaluator"), shapes,
-                   flag_map(raw.get("required_flags", {}), "required_flags"),
+                   flag_map(raw.get("required_flags", {}), "required_flags", engine=engine),
                    _lim(raw.get("expected_speedup", 1.3), "expected_speedup", low=1.01, high=5),
                    _lim(raw.get("min_gain_pct", 3), "kernel min_gain_pct", low=0.001),
                    _lim(raw.get("max_shape_regression_pct", 3), "max_shape_regression_pct"),
@@ -365,7 +400,32 @@ class Task:
                    _regex(raw.get("ncu_kernel_regex", regex), "ncu_kernel_regex"),
                    tuple(_p(base, x) for x in seq(raw.get("manual_actions", []), "manual_actions",
                                                    maximum=20)),
-                   _p(base, raw["shape_spec"]) if "shape_spec" in raw else None)
+                   _p(base, raw["shape_spec"]) if "shape_spec" in raw else None, unit)
+
+
+@dataclass(frozen=True)
+class RSInferSettings:
+    served_model_name: str
+    dtype: str
+    cuda_graph: str
+    max_rows: int
+    max_context: int
+    mem_fraction: float
+    live_probe: bool
+    tokenizer_path: Path | None
+
+    @classmethod
+    def parse(cls, raw, base):
+        obj(raw, "rsinfer", cls.__dataclass_fields__)
+        dtype, graph = raw.get("dtype", "bf16"), raw.get("cuda_graph", "auto")
+        if dtype not in ("bf16", "f32") or graph not in ("off", "auto", "required"):
+            raise TuneError("RSInfer dtype must be bf16/f32 and cuda_graph off/auto/required")
+        return cls(string(raw.get("served_model_name", "tune-rsinfer"), "model name", 120), dtype, graph,
+                   _int(raw.get("max_rows", 32), "rsinfer.max_rows", 1, 1024),
+                   _int(raw.get("max_context", 4096), "rsinfer.max_context", 8, 2**20),
+                   _lim(raw.get("mem_fraction", 0.80), "rsinfer.mem_fraction", low=0.05, high=0.99),
+                   boolean(raw.get("live_probe", True), "rsinfer.live_probe"),
+                   _p(base, raw["tokenizer_path"]) if "tokenizer_path" in raw else None)
 
 
 @dataclass(frozen=True)
@@ -397,16 +457,33 @@ class Config:
     gpu_watch: GPUWatch
     knowledge: KnowledgeSettings
     config_dir: Path
+    engine: str
+    rsinfer: RSInferSettings | None
 
     @classmethod
-    def load(cls, path: Path, *, base_dir=None):
+    def load(cls, path: Path, *, base_dir=None, pinned_commit=None):
         path = path.resolve()
         raw = strict_json(path.read_text(encoding="utf-8"))
         obj(raw, "config", cls.__dataclass_fields__.keys() - {"config_dir"},
-            ("source_repo", "source_commit", "python", "model_path", "gpu_product",
+            ("python", "model_path", "gpu_product",
              "workloads", "parity_prompts"))
         base = Path(base_dir) if base_dir is not None else path.parent
-        commit = raw["source_commit"]
+        engine = raw.get("engine", "sglang")
+        if engine not in ("rsinfer", "sglang"):
+            raise TuneError("engine must be rsinfer or sglang")
+        settings = RSInferSettings.parse(raw.get("rsinfer", {}), base) if engine == "rsinfer" else None
+        if engine == "sglang" and "rsinfer" in raw:
+            raise TuneError("RSInfer settings require engine=rsinfer")
+        vendor = Path(__file__).resolve().parents[1] / "third_party" / "RSInfer"
+        commit = raw.get("source_commit", "pinned" if settings else None)
+        source = _p(base, raw["source_repo"]) if "source_repo" in raw else vendor
+        if engine == "sglang" and "source_repo" not in raw:
+            raise TuneError("SGLang requires source_repo")
+        if engine == "rsinfer" and commit == "pinned":
+            if source != vendor:
+                raise TuneError("source_commit=pinned uses the project's RSInfer submodule; custom source_repo needs full SHA")
+            from .vendor import pinned
+            commit = pinned_commit or pinned(vendor.parent.parent)
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise TuneError("source_commit must be a full, lowercase Git commit hash")
         product = raw["gpu_product"]
@@ -424,7 +501,9 @@ class Config:
         module = raw.get("bench_module", "sglang.bench_serving")
         if module not in ("sglang.bench_serving", "sglang.benchmark.serving"):
             raise TuneError("unsupported SGLang bench module")
-        workloads = tuple(Workload.parse(x, base) for x in
+        if settings and "bench_module" in raw:
+            raise TuneError("RSInfer has a dedicated HTTP bench client; remove bench_module")
+        workloads = tuple(Workload.parse(x, base, engine) for x in
                           seq(raw["workloads"], "workloads", minimum=1, maximum=12))
         ids = [w.id for w in workloads]
         _distinct(ids, "workload id")
@@ -444,19 +523,29 @@ class Config:
         if any(w.mlperf and w.mlperf.scenario == "Offline" and offline_unsupported.intersection(w.slo)
                for w in workloads):
             raise TuneError("MLPerf Offline cannot use latency SLOs")
-        sweeps = {slug(k, "sweep id"): flag_map(v, f"sweep {k}", mutable=True)
+        flags = flag_map(raw.get("flags", {}), "flags", engine=engine)
+        sweeps = {slug(k, "sweep id"): flag_map(v, f"sweep {k}", mutable=True, engine=engine)
                   for k, v in obj(raw.get("sweeps", {}), "sweeps").items()}
         if len(sweeps) > 64 or any(not v for v in sweeps.values()):
             raise TuneError("sweeps require 1+ flags per entry, at most 64 entries")
-        tasks = tuple(Task.parse(x, base) for x in seq(raw.get("tasks", []), "tasks", maximum=20))
+        if settings:
+            if any(set(change) - set(flags) for change in sweeps.values()):
+                raise TuneError("RSInfer requires every swept key to have an explicit baseline flag")
+            for mapping in (flags, *sweeps.values()):
+                if mapping.get("sched.max_batch", 1) > settings.max_rows or any(
+                        n > settings.max_rows for n in mapping.get("plan.graph_buckets", [])):
+                    raise TuneError("RSInfer sched.max_batch/graph buckets exceed rsinfer.max_rows")
+        tasks = tuple(Task.parse(x, base, engine) for x in seq(raw.get("tasks", []), "tasks", maximum=20))
         _distinct([t.id for t in tasks], "kernel task id")
         build = _argv(raw.get("build", []), "build", minimum=0)
         built_paths = tuple(relative(x) for x in
                             seq(raw.get("built_pythonpaths", []), "built_pythonpaths", maximum=8))
         if any(p.startswith("sgl-kernel/") for t in tasks for p in t.files) and not (build and built_paths):
             raise TuneError("sgl-kernel sources require build and built_pythonpaths (no installed-wheel fallback)")
+        if settings and (build or built_paths):
+            raise TuneError("RSInfer builds native Units with its declared build hooks, not build/built_pythonpaths")
         defaults = {"startup": 900, "bench": 2400, "http": 60, "profile": 300,
-                    "build": 1800, "kernel": 600, "ncu": 300, "doctor": 180}
+                    "build": 1800, "kernel": 600, "ncu": 300, "doctor": 180, "mutation": 600}
         times = {**defaults, **obj(raw.get("timeouts", {}), "timeouts", defaults)}
         # Preserve the venv path (resolving its python symlink can silently bypass the venv).
         python = (base / Path(string(raw["python"], "python")).expanduser()).absolute()
@@ -464,9 +553,9 @@ class Config:
         idle = boolean(raw.get("require_idle", True), "require_idle")
         if not idle:
             raise TuneError("require_idle=false is no longer supported: measurements must be isolated")
-        return cls(_p(base, raw["source_repo"]), commit, python, _p(base, raw["model_path"]),
+        return cls(source, commit, python, _p(base, raw["model_path"]),
                    product, gpus, _int(raw.get("port", 30000), "port", 1024, 65535),
-                   module, flag_map(raw.get("flags", {}), "flags"), sweeps, workloads,
+                   module, flags, sweeps, workloads,
                    tuple(string(p, "parity prompt", 2000) for p in
                          seq(raw["parity_prompts"], "parity_prompts", minimum=1, maximum=32)),
                    _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128), policy,
@@ -476,7 +565,7 @@ class Config:
                    build, built_paths, {k: _int(v, f"timeout {k}", 1, 43200)
                                         for k, v in times.items()},
                    idle, gpu_count, GPUWatch.parse(raw.get("gpu_watch", {})),
-                   KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base)
+                   KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base, engine, settings)
 
     def workload(self, name):
         return next(w for w in self.workloads if w.id == name)

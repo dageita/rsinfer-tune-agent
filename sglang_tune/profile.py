@@ -219,6 +219,7 @@ def operator_weights(profiles, candidate, cfg):
                 result.append({"task": task.id, "case": case, "device": device,
                                "calls": match["calls"], "share_pct": share_pct, "kernel_ns": match["ns"],
                                "expected_speedup": task.expected_speedup, "files": list(task.files),
+                               "unit": getattr(task, "unit", None),
                                "headroom_proxy_pct": headroom, "blockers": blockers,
                                "rank_score": headroom * (stats["active_span_ns"] / longest) *
                                (1 if case == cfg.policy.primary else 0.6)})

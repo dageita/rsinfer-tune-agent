@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,7 +13,8 @@ from .control import lease, now
 # Hypotheses, not hardware-validated gains or flags to blindly apply.
 BRANCHES = {
     "L20": {
-        "arch": "sm_89", "prior_flags": ["--chunked-prefill-size", "--decode-attention-backend",
+        "arch": "sm_89", "prior_flags": ["sched.token_budget", "sched.max_batch", "sched.overlap",
+                                        "plan.graph_buckets", "--chunked-prefill-size", "--decode-attention-backend",
                                         "--max-running-requests", "--cuda-graph-max-bs"],
         "hypotheses": [
             "L20/Ada: try traffic reduction, contiguous/vectorized KV access and supported tensor-core paths. "
@@ -22,7 +24,8 @@ BRANCHES = {
         ],
     },
     "H20": {
-        "arch": "sm_90", "prior_flags": ["--decode-attention-backend", "--max-running-requests",
+        "arch": "sm_90", "prior_flags": ["sched.overlap", "plan.graph_buckets", "sched.max_batch", "sched.token_budget",
+                                        "--decode-attention-backend", "--max-running-requests",
                                         "--cuda-graph-max-bs", "--chunked-prefill-size"],
         "hypotheses": [
             "H20/Hopper: for memory-heavy decode, try KV reuse, batching and split/reduction tuning; "
@@ -34,6 +37,7 @@ BRANCHES = {
 }
 
 SOURCES = (
+    ("rsinfer", "open-agent-infra/RSInfer", None),
     ("sglang", "sgl-project/sglang", None),
     ("kda", "NVlabs/kda", None),
     ("kernelagent", "meta-pytorch/KernelAgent", None),
@@ -160,7 +164,7 @@ def scope(cfg, signature):
                                          "input_len", "output_len", "flush_cache", "warmup", "slo")}
              | {"backend": w.mlperf.scenario if w.mlperf else "serving"} for w in cfg.workloads]
     source_files = [v["sha256"] for v in signature["files"].values()]
-    identity = {"product": cfg.gpu_product, "gpus": cfg.gpu_count,
+    identity = {"engine": cfg.engine, "product": cfg.gpu_product, "gpus": cfg.gpu_count,
                 "model_config_sha256": signature["model_config_sha256"],
                 "model_snapshot": hashlib.sha256(canonical(signature["model_files"]).encode()).hexdigest(),
                 "cases": cases, "primary": cfg.policy.primary, "objective": cfg.policy.objective,
@@ -171,6 +175,13 @@ def scope(cfg, signature):
                 "driver": [d["driver_version"] for d in signature["gpus"]],
                 "task_shapes": signature["shape_specs"], "fixtures": sorted(source_files),
                 "base_flags": cfg.flags}
+    if cfg.rsinfer:
+        settings = asdict(cfg.rsinfer)
+        settings.pop("live_probe")  # Probe policy does not affect the cold serving topology.
+        settings.pop("tokenizer_path")
+        info = signature["engine_info"]
+        identity["deployment"] = {**settings, "tokenizer_files": info["tokenizer_files"],
+                                  "bench_sha256": info["client_sha256"], "placement": info["placement"]}
     return hashlib.sha256(canonical(identity).encode()).hexdigest()[:24]
 
 
@@ -206,7 +217,7 @@ def learn(cfg, snapshot, report, delivery, root):
         raise TuneError("refusing to learn from a non-final or unverified result")
     metrics = gate["workloads"][cfg.policy.primary]
     card = {"verified": True, "scope": snapshot["scope"], "gpu_product": cfg.gpu_product,
-            "gpu_count": cfg.gpu_count, "base_commit": report["base_commit"], "commit": report["winner_commit"],
+            "engine": cfg.engine, "gpu_count": cfg.gpu_count, "base_commit": report["base_commit"], "commit": report["winner_commit"],
             "trial": delivery["candidate"], "flags": delivery["flags"],
             "gain_pct": {k: round(v["gain_pct"], 3) for k, v in metrics.items()},
             "verified_sweeps": [{"id": r["action"]["id"], "flags": r["action"]["flags"]} for r in report["trials"]

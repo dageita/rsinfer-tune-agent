@@ -30,7 +30,7 @@ def marker_pattern(marker):
 
 
 class Campaign:
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self, cfg, sources, runner, root, signature, planner=None):
         self.cfg, self.sources, self.runner, self.root = cfg, sources, runner, root
@@ -192,14 +192,14 @@ class Campaign:
             if self.planner.available:
                 try:
                     order = self.planner.rank(order, {"options": self.cfg.sweeps, "current_flags": self.current.flags,
-                        "gpu": self.cfg.gpu_product, "profiles": compact_profiles(self.profiles),
+                        "gpu": self.cfg.gpu_product, "engine": self.cfg.engine, "profiles": compact_profiles(self.profiles),
                         "objective": self.cfg.policy.objective, "knowledge": s["knowledge"]})
                 except (TuneError, OSError) as exc:
                     self.event("planner-fallback", message=str(exc)[:1200])
             s["order"] = order
             write_json(self.root / "config_order.json", order)
             self.save()
-        effective = lambda flags: {k: v for k, v in flags.items() if v is not False and v is not None}
+        effective = self.runner.effective_flags
         while s["cursor"] < len(s["order"]):
             i = s["cursor"]
             ident = s["order"][i]
@@ -250,6 +250,7 @@ class Campaign:
                     self.event("ncu-unavailable", message=str(exc)[:1200])
             action = self.planner.suggest({
                 "gpu_product": self.cfg.gpu_product, "architecture": arch, "objective": self.cfg.policy.objective,
+                "engine": self.cfg.engine, "unit": task.unit,
                 "flags": self.current.flags, "route": pending["action"]["route"], "shape_weights": task.shapes,
                 "shape_spec": self.runner.specs.get(task.id, {}).get("data"),
                 "profiles": compact_profiles(self.profiles), "ncu_counters": counters,
@@ -357,6 +358,13 @@ class Campaign:
                 info["engagement"] = self.substep(p, "engagement", lambda:
                     self.engagement(candidate, route, task, marker, out))
             self.sources.pin(f"attempts/{trial}", candidate.rev.commit)
+            if getattr(self.runner, "live_enabled", False):
+                failure_stage = "rsinfer_live_probe"
+                def probe():
+                    value, directory = self.runner.guarded(f"{trial}-live-probe", out / "live", lambda d:
+                        self.runner.live_probe(self.current, candidate, d, self.state["probes"]))
+                    return {**value, "artifact": str(directory.relative_to(self.root))}
+                info["live_probe"] = self.substep(p, "live_probe", probe)
             failure_stage = "serving_ab"
             ab = self.substep(p, "ab", lambda: self.validation(self.current, candidate, out / "ab", "AB", 1))
             info["ab"] = ab["artifact"]
@@ -506,27 +514,31 @@ class Campaign:
             (root / "winner.patch").write_text(patch, encoding="utf-8")
         else:
             (root / "winner.patch").unlink(missing_ok=True)
-        argv = self.runner.launch_argv(winner.flags)
+        argv = self.runner.delivery_argv(winner.flags)
         uuids = ",".join(d["uuid"] for d in self.runner.gpus)
         script = root / "launch.sh"
         build = ""
         # Native extension build paths and hooks are recorded but not silently executed in delivery.
         for rel in self.cfg.built_pythonpaths:
             build += f'test -d "$CHECKOUT"/{shlex.quote(rel)} || {{ echo "Build native extensions first" >&2; exit 1; }}\n'
-        pythonpath = ":".join(["$CHECKOUT/python", *["$CHECKOUT/" + rel for rel in self.cfg.built_pythonpaths]])
+        pythonpath = ":".join([f"$CHECKOUT/{self.runner.engine_dir}", *["$CHECKOUT/" + rel for rel in self.cfg.built_pythonpaths]])
+        command = " ".join(
+            ('"$CHECKOUT"' + shlex.quote(arg[len("{checkout}"):])) if arg.startswith("{checkout}") else
+            '"$RUN_DIR"' if arg == "{run}" else shlex.quote(arg) for arg in argv)
+        engine_guard = self.runner.delivery_checks()
         script.write_text(
             '#!/usr/bin/env bash\nset -euo pipefail\n'
-            'CHECKOUT=$(cd "${1:?Pass an isolated SGLang checkout as argv[1]}" && pwd -P)\n'
+            'CHECKOUT=$(cd "${1:?Pass an isolated engine checkout as argv[1]}" && pwd -P)\n'
             'cd "$CHECKOUT"\n'
             f'test "$(git write-tree)" = {shlex.quote(expected_tree)} || '
             '{ echo "Checkout index must match the delivered tree (apply winner.patch with --index)" >&2; exit 1; }\n'
             'git diff --quiet -- || { echo "Tracked working tree differs from the delivered tree" >&2; exit 1; }\n'
-            + build + f'export PYTHONPATH="{pythonpath}"\n'
+            + build + engine_guard + f'export PYTHONPATH="{pythonpath}"\n'
             'export PYTHONNOUSERSITE=1 CUDA_DEVICE_ORDER=PCI_BUS_ID HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1\n'
             f'CUDA_VISIBLE_DEVICES={shlex.quote(uuids)}\nexport CUDA_VISIBLE_DEVICES\n'
-            'exec ' + shlex.join(argv) + '\n', encoding="utf-8")
+            'exec ' + command + '\n', encoding="utf-8")
         script.chmod(0o755)
-        write_json(root / "winner.json", {"status": status, "base_commit": anchor, "winner_commit": winner.rev.commit,
+        write_json(root / "winner.json", {"status": status, "engine": self.cfg.engine, "base_commit": anchor, "winner_commit": winner.rev.commit,
                                          "candidate": winner.name, "tree": expected_tree, "flags": winner.flags,
                                          "argv": argv, "gpu_uuids": uuids.split(","), "build": list(self.cfg.build),
                                          "built_pythonpaths": list(self.cfg.built_pythonpaths),
@@ -535,6 +547,7 @@ class Campaign:
                    "trials": self.state["records"], "initial": self.state["initial"], "verified_comparison": final,
                    "final_error": error, "model_calls": self.planner.calls}
         summary["gpu_product"] = self.cfg.gpu_product
+        summary["engine"] = self.cfg.engine
         summary["baseline_artifact"] = self.state["baseline_artifact"]
         summary["protocol"] = "AB → independent ABA → final full ABA"
         write_json(self.root / "report.json", summary)
@@ -542,9 +555,9 @@ class Campaign:
             learn(self.cfg, self.state["knowledge"], summary, strict_json((root / "winner.json").read_bytes()), self.root)
         except (TuneError, OSError) as exc:
             self.event("knowledge-write-failed", message=str(exc))
-        rows = ["# SGLang 调优报告", "", f"- 结果：**{status}**", f"- 原始 commit：`{anchor}`",
+        rows = [f"# {self.cfg.engine} 调优报告", "", f"- 结果：**{status}**", f"- 原始 commit：`{anchor}`",
                 f"- 交付 commit：`{winner.rev.commit}`（{winner.name}）",
-                f"- GPU：{self.cfg.gpu_product} × {self.cfg.gpu_count}",
+                f"- 引擎：{self.cfg.engine}", f"- GPU：{self.cfg.gpu_product} × {self.cfg.gpu_count}",
                 f"- 主目标：{self.cfg.policy.primary}/{self.cfg.policy.objective}",
                 f"- 共 {self.trials} 次候选试验",
                 "", "## 最终验收（原始版 A / 组装候选 B）", ""]

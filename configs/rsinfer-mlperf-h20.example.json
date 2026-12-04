@@ -1,0 +1,208 @@
+{
+  "engine": "rsinfer",
+  "source_commit": "pinned",
+  "python": "/srv/venvs/rsinfer/bin/python",
+  "model_path": "/srv/models/qwen-compatible",
+  "gpu_product": "H20",
+  "gpu_count": 1,
+  "port": 30000,
+  "rsinfer": {
+    "served_model_name": "tune-rsinfer",
+    "cuda_graph": "auto",
+    "dtype": "bf16",
+    "max_rows": 64,
+    "max_context": 4096,
+    "mem_fraction": 0.8,
+    "live_probe": true
+  },
+  "flags": {
+    "sched.overlap": false,
+    "sched.token_budget": 2048,
+    "sched.max_batch": 32,
+    "alloc.radix_cache": true,
+    "plan.graph_buckets": []
+  },
+  "sweeps": {
+    "overlap": {
+      "sched.overlap": true
+    },
+    "prefill_alt": {
+      "sched.token_budget": 4096
+    },
+    "batch_alt": {
+      "sched.max_batch": 64
+    },
+    "graph_buckets": {
+      "plan.graph_buckets": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32
+      ]
+    }
+  },
+  "workloads": [
+    {
+      "id": "decode",
+      "role": "decode",
+      "requests": 200,
+      "concurrency": 16,
+      "input_len": 448,
+      "output_len": 96,
+      "rate": "inf",
+      "seed": 1801,
+      "warmup": 16
+    },
+    {
+      "id": "prefill",
+      "role": "prefill",
+      "requests": 160,
+      "concurrency": 8,
+      "input_len": 2300,
+      "output_len": 12,
+      "rate": "inf",
+      "seed": 1802,
+      "warmup": 8
+    },
+    {
+      "id": "loadgen",
+      "role": "mixed",
+      "mlperf": {
+        "argv": [
+          "{python}",
+          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "--base-url",
+          "{base_url}",
+          "--out",
+          "{out}",
+          "--prompts",
+          "{config_dir}/mlperf-prompts.example.json",
+          "--scenario",
+          "Server",
+          "--qps",
+          "8",
+          "--duration-ms",
+          "60000",
+          "--queries",
+          "512"
+        ],
+        "confirmation_argv": [
+          "{python}",
+          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "--base-url",
+          "{base_url}",
+          "--out",
+          "{out}",
+          "--prompts",
+          "{config_dir}/mlperf-prompts.example.json",
+          "--scenario",
+          "Server",
+          "--qps",
+          "8",
+          "--duration-ms",
+          "15000",
+          "--queries",
+          "256"
+        ],
+        "profile_argv": [
+          "{python}",
+          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "--base-url",
+          "{base_url}",
+          "--out",
+          "{out}",
+          "--prompts",
+          "{config_dir}/mlperf-prompts.example.json",
+          "--scenario",
+          "Server",
+          "--qps",
+          "8",
+          "--duration-ms",
+          "5000",
+          "--queries",
+          "64"
+        ],
+        "scenario": "Server",
+        "inputs": [
+          "mlperf-prompts.example.json"
+        ]
+      }
+    }
+  ],
+  "parity_prompts": [
+    "Explain why matrix multiplication benefits from tiling.",
+    "请用一句话解释连续批处理。",
+    "Write a function to merge two sorted lists in Python."
+  ],
+  "parity_tokens": 16,
+  "policy": {
+    "primary": "loadgen",
+    "objective": "mlperf_p99_tpot_ms",
+    "min_gain_pct": 1.5,
+    "max_regression_pct": {
+      "mlperf_p99_tpot_ms": 5,
+      "mlperf_p99_ttft_ms": 5
+    },
+    "aba_requests": 96,
+    "max_noise_pct": 5,
+    "blocks": 1,
+    "final_blocks": 2,
+    "max_trials": 7,
+    "config_trials": 4,
+    "patience": 4
+  },
+  "profile": {
+    "enabled": true,
+    "workloads": [
+      "loadgen",
+      "decode"
+    ],
+    "requests": 48,
+    "warm_requests": 16,
+    "min_share_pct": 2,
+    "min_headroom_pct": 0.5,
+    "min_calls": 8
+  },
+  "tasks": [
+    {
+      "id": "flashinfer-kv-index",
+      "unit": "kernels.triton",
+      "kernel_regex": "create_flashinfer_kv_indices_triton",
+      "files": [
+        "engine/kernels/triton/kv_indices.py",
+        "engine/kernels/triton/ops.py"
+      ],
+      "shape_spec": "rsinfer-kv-shapes.json",
+      "shapes": {
+        "short": 1,
+        "mixed": 2,
+        "long": 1
+      },
+      "evaluator": [
+        "{python}",
+        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py"
+      ],
+      "ncu_command": [
+        "{python}",
+        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py",
+        "--profile-shape",
+        "mixed"
+      ],
+      "manual_actions": [
+        "actions/rsinfer-kv-indices-tile256.json"
+      ],
+      "min_gain_pct": 3
+    }
+  ],
+  "llm": {
+    "provider": "off"
+  },
+  "knowledge": {
+    "directory": "../runs/knowledge",
+    "refresh_on_run": false,
+    "learn": true
+  },
+  "output_dir": "../runs"
+}

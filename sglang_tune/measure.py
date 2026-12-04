@@ -11,7 +11,7 @@ from .config import METRICS, MLPERF_METRICS
 COUNTS = ("completed", "total_input_tokens", "total_output_tokens")
 
 
-def serving_sample(path: Path, workload, requests: int):
+def serving_sample(path: Path, workload, requests: int, *, exact_input=True):
     # SGLang may serialize an infinite arrival rate in its metadata. Only read/validate
     # the metric and token fields; do not copy arbitrary server_info into the Agent.
     try:
@@ -28,7 +28,7 @@ def serving_sample(path: Path, workload, requests: int):
         raise TuneError(f"{workload.id}: {sample['completed']}/{requests} requests completed")
     if sample["total_output_tokens"] != requests * workload.output_len:
         raise TuneError(f"{workload.id}: generated token count does not match the fixed workload")
-    if workload.dataset is None and sample["total_input_tokens"] != requests * workload.input_len:
+    if exact_input and workload.dataset is None and sample["total_input_tokens"] != requests * workload.input_len:
         raise TuneError(f"{workload.id}: random token ID input count does not match the workload")
     if not math.isclose(sample["output_throughput"], sample["total_output_tokens"] / sample["duration"],
                         rel_tol=1e-3):

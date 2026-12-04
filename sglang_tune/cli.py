@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import knowledge
+from . import knowledge, vendor
 from .common import TuneError, strict_json, write_json
 from .config import Config
 from .control import Control, Paused, lease
@@ -71,21 +71,26 @@ def execute(args):
         raw = origin.read_bytes()
         if (meta.get("format") != Campaign.VERSION or meta.get("kind") != "run"
                 or hashlib.sha256(raw).hexdigest() != meta.get("config_sha256")):
-            raise TuneError("this is not an intact V2 run/config snapshot")
+            raise TuneError(f"this is not an intact V{Campaign.VERSION} run/config snapshot")
         if meta.get("engine_sha256") != engine_fingerprint():
             raise TuneError("resume requires the same framework code used to create this run")
-        cfg = Config.load(origin, base_dir=meta["config_directory"])
+        cfg = Config.load(origin, base_dir=meta["config_directory"], pinned_commit=meta["source_commit"])
     else:
         origin = args.config.resolve()
         raw = origin.read_bytes()
         cfg = Config.load(origin)
+        if getattr(args, "default_engine", None) and cfg.engine != args.default_engine:
+            raise TuneError(f"use a configuration explicitly setting engine={args.default_engine}")
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         root = Path(tempfile.mkdtemp(prefix=f"{args.mode}-{cfg.gpu_product}-{stamp}-", dir=cfg.output_dir))
         (root / "input_config.json").write_bytes(raw)
         write_json(root / "run_meta.json", {"format": Campaign.VERSION, "kind": args.mode,
             "config_directory": str(origin.parent), "config_sha256": hashlib.sha256(raw).hexdigest(),
-            "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product})
+            "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product,
+            "engine": cfg.engine, "source_commit": cfg.source_commit})
+    if getattr(args, "default_engine", None) and cfg.engine != args.default_engine:
+        raise TuneError(f"use a configuration explicitly setting engine={args.default_engine}")
     print(f"Run artifacts: {root}", flush=True)
     with lease(root / ".run.lock"):
         checkpoint = root / "checkpoint.json"
@@ -93,7 +98,11 @@ def execute(args):
             print(f"Run already completed. See {root / 'report.md'}")
             return
         control = Control(root, getattr(args, "stop_event", None))
-        runner = Runner(cfg, PROJECT, root, control)
+        if cfg.engine == "rsinfer":
+            from .rsinfer_backend import RSInferRunner
+            runner = RSInferRunner(cfg, PROJECT, root, control)
+        else:
+            runner = Runner(cfg, PROJECT, root, control)
         sources = None
         try:
             for task in cfg.tasks:
@@ -127,7 +136,9 @@ def execute(args):
                             write_json(root / "cleanup_errors.json", errors)
         except (KeyboardInterrupt, GPUUnavailable) as exc:
             control.event("paused", state="paused", message=str(exc) or "interrupted")
-            print(f"Resume: python3 -m sglang_tune resume {str(root)!r}", file=sys.stderr, flush=True)
+            if args.mode != "doctor":
+                module = "rsinfer_tune" if cfg.engine == "rsinfer" else "sglang_tune"
+                print(f"Resume: python3 -m {module} resume {str(root)!r}", file=sys.stderr, flush=True)
             raise
         except (TuneError, OSError, ValueError) as exc:
             control.event("failed", state="failed", message=str(exc))
@@ -182,8 +193,12 @@ def show_status(root, watch, event):
             break
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="sglang-tune", description="Resumable SGLang tuning on L20/H20")
+def rsinfer_main():
+    return main(prog="rsinfer-tune", default_engine="rsinfer")
+
+
+def main(argv=None, *, prog="sglang-tune", default_engine=None):
+    parser = argparse.ArgumentParser(prog=prog, description="Resumable RSInfer/SGLang tuning on L20/H20")
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode in ("doctor", "run", "resume"):
         command = modes.add_parser(mode)
@@ -198,11 +213,16 @@ def main(argv=None):
     kb = modes.add_parser("knowledge", help="refresh public repository metadata; never executes community code")
     kb.add_argument("action", choices=("sync", "watch"))
     kb.add_argument("directory", type=Path)
+    up = modes.add_parser("upstream", help="inspect or explicitly stage a new RSInfer Git submodule pin")
+    up.add_argument("action", choices=("status", "sync"))
+    up.add_argument("--ref", default="master", help="RSInfer branch/tag or commit to fetch")
+    up.add_argument("--apply", action="store_true", help="checkout and stage the fetched Git link; no auto-commit")
     trace = modes.add_parser("analyze-trace", help="summarize exported Nsight SQLite, no GPU needed")
     trace.add_argument("sqlite", type=Path)
     trace.add_argument("--top", type=int, default=20, choices=range(1, 101), metavar="1..100")
     args = parser.parse_args(argv)
     args.stop_event = threading.Event()
+    args.default_engine = default_engine
     previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
     def terminate(_signum, _frame):
@@ -217,6 +237,10 @@ def main(argv=None):
             request_stop(args.run_dir.resolve())
         elif args.mode == "analyze-trace":
             print(json.dumps(read_trace(args.sqlite, top=args.top), indent=2, ensure_ascii=False))
+        elif args.mode == "upstream":
+            value = (vendor.status(PROJECT) if args.action == "status" else
+                     vendor.update(PROJECT, args.ref, apply=args.apply))
+            print(json.dumps(value, indent=2, ensure_ascii=False))
         elif args.mode == "knowledge":
             def check():
                 if args.stop_event.is_set():

@@ -139,7 +139,7 @@ def stop_group(proc, grace=3):
 
 
 @contextmanager
-def process(argv, *, cwd, env, log, track=None):
+def process(argv, *, cwd, env, log, track=None, leave_successful_group=False):
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("wb") as stream:
         try:
@@ -154,15 +154,17 @@ def process(argv, *, cwd, env, log, track=None):
                     yield proc
                 finally:
                     stopped = True
-                    stop_group(proc)
+                    if not leave_successful_group or proc.poll() != 0:
+                        stop_group(proc)
         finally:
             # Ownership registration may itself fail; we still own this process.
             if not stopped:
                 stop_group(proc)
 
 
-def run(argv, *, cwd, env, log, timeout, check=None, track=None):
-    with process(argv, cwd=cwd, env=env, log=log, track=track) as proc:
+def run(argv, *, cwd, env, log, timeout, check=None, track=None, leave_successful_group=False):
+    with process(argv, cwd=cwd, env=env, log=log, track=track,
+                 leave_successful_group=leave_successful_group) as proc:
         try:
             if check is None:
                 status = proc.wait(timeout=timeout)

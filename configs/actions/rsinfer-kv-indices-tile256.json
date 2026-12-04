@@ -1,0 +1,22 @@
+{
+  "kind": "patch",
+  "trace_marker": "tune_kv256",
+  "hypothesis": "Try a smaller per-row KV-index tile on the observed ragged decode shapes; confirm graph dispatch and E2E before keeping.",
+  "edits": [
+    {
+      "path": "engine/kernels/triton/kv_indices.py",
+      "old": "def create_flashinfer_kv_indices_triton(",
+      "new": "def create_flashinfer_kv_indices_triton_tune_kv256("
+    },
+    {
+      "path": "engine/kernels/triton/kv_indices.py",
+      "old": "BLOCK_SIZE: tl.constexpr = 512",
+      "new": "BLOCK_SIZE: tl.constexpr = 256"
+    },
+    {
+      "path": "engine/kernels/triton/ops.py",
+      "old": "_create_flashinfer_kv_indices: Any = kv_indices.create_flashinfer_kv_indices_triton",
+      "new": "_create_flashinfer_kv_indices: Any = kv_indices.create_flashinfer_kv_indices_triton_tune_kv256"
+    }
+  ]
+}

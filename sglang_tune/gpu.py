@@ -74,7 +74,21 @@ def process_identity(pid):
 class Owners:
     def __init__(self):
         self.roots = {}
+        self.engine_tokens = set()
         self.lock = threading.Lock()
+
+    @contextmanager
+    def track_engine(self, token):
+        # An interactive Nsight launch can re-parent native RSInfer's NodeAgent.
+        # The per-instance marker is inherited by those processes, not by bench clients.
+        exact = ("RSI_TUNE_ENGINE_TOKEN=" + token).encode("ascii")
+        with self.lock:
+            self.engine_tokens.add(exact)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.engine_tokens.discard(exact)
 
     @contextmanager
     def track(self, proc):
@@ -89,7 +103,16 @@ class Owners:
     def owns(self, pid):
         with self.lock:
             roots = dict(self.roots)
+            tokens = set(self.engine_tokens)
         value = process_identity(pid)
+        if tokens and value is not None:
+            try:
+                environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                # Check starttime again; a PID can be recycled between /proc reads.
+                if tokens.intersection(environment) and process_identity(pid) == value:
+                    return True
+            except OSError:
+                pass
         if pid in roots and roots[pid] == value and value is not None:
             return True
         # Group check also handles cases where an intermediate process was reaped.

@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from .common import TuneError, obj, seq, string
+from .common import TuneError, obj, seq, stop_group, string
 
 MARKER = re.compile(r"tune_[a-z][a-z0-9_]{4,47}\Z")
 
@@ -18,18 +20,38 @@ class Revision:
     commit: str
 
 
-def git(cwd, *args, timeout=120):
+def git(cwd, *args, timeout=120, check=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
             "-c", "core.autocrlf=false", "-C", str(cwd), *map(str, args)]
+    if check:
+        check()
     try:
-        p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as p:
+            end = time.monotonic() + timeout
+            try:
+                while True:
+                    if check:
+                        check()
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    try:
+                        out, err = p.communicate(timeout=min(0.25, remaining) if check else remaining)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException:
+                stop_group(p)
+                raise
+            status = p.returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise TuneError(f"git {args[0]} failed: {exc}") from exc
-    if p.returncode:
-        raise TuneError(f"git {args[0]} failed: {p.stderr.decode(errors='replace')[-1800:].strip()}")
-    return p.stdout.decode("utf-8", errors="strict")
+    if status:
+        raise TuneError(f"git {args[0]} failed: {err.decode(errors='replace')[-1800:].strip()}")
+    return out.decode("utf-8", errors="strict")
 
 
 def validate_action(raw, task):
@@ -61,10 +83,11 @@ def validate_action(raw, task):
 class Sources:
     """Run-private Git object store/worktrees; never checks out or commits in the input repo."""
 
-    def __init__(self, cfg, root):
+    def __init__(self, cfg, root, check=None):
         self.root = root
         self.repo = root / "repo"
         self.trees = root / "trees"
+        self.check = check
         self.product = cfg.gpu_product
         self.prefix = f"refs/heads/tune/{self.product}/"
         self.active = {}
@@ -75,8 +98,15 @@ class Sources:
                 raise TuneError("source_commit must name the commit itself, not a tag object")
             # Local clone with independent objects: the original checkout/refs may
             # be deleted or pruned while this experiment is paused.
-            git(root, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--quiet", "--",
-                cfg.source_repo, self.repo, timeout=600)
+            # Publish the repository atomically so an interrupted clone is not
+            # mistaken for a usable object store when the campaign resumes.
+            with TemporaryDirectory(prefix=".repo-clone-", dir=root) as temp:
+                staged = Path(temp) / "repo"
+                git(root, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--quiet", "--",
+                    cfg.source_repo, staged, timeout=600, check=check)
+                if check:
+                    check()
+                staged.rename(self.repo)
         found = git(self.repo, "rev-parse", "--verify", f"{cfg.source_commit}^{{commit}}").strip()
         if found != cfg.source_commit:
             raise TuneError("workspace object store no longer has its immutable base")
@@ -103,7 +133,7 @@ class Sources:
 
     def checkout(self, name, commit):
         path = self.trees / name
-        git(self.repo, "worktree", "add", "--quiet", "--detach", path, commit)
+        git(self.repo, "worktree", "add", "--quiet", "--detach", path, commit, check=self.check)
         rev = Revision(name, path, commit)
         self.active[name] = rev
         return rev

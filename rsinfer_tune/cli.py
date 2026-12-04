@@ -24,13 +24,13 @@ from .runner import Runner
 from .source import Sources
 from .workflow import Campaign
 
-PROJECT = Path(__file__).resolve().parents[1]
+PACKAGE_PARENT = Path(__file__).resolve().parents[1]
 
 
 def engine_fingerprint():
     sha = hashlib.sha256()
     for p in sorted(Path(__file__).parent.rglob("*.py")):
-        sha.update(str(p.relative_to(PROJECT)).encode() + b"\0" + p.read_bytes() + b"\0")
+        sha.update(str(p.relative_to(PACKAGE_PARENT)).encode() + b"\0" + p.read_bytes() + b"\0")
     return sha.hexdigest()
 
 
@@ -74,11 +74,14 @@ def execute(args):
             raise TuneError(f"this is not an intact V{Campaign.VERSION} run/config snapshot")
         if meta.get("engine_sha256") != engine_fingerprint():
             raise TuneError("resume requires the same framework code used to create this run")
-        cfg = Config.load(origin, base_dir=meta["config_directory"], pinned_commit=meta["source_commit"])
+        project = vendor.project_root(Path(meta["config_directory"]))
+        cfg = Config.load(origin, base_dir=meta["config_directory"], pinned_commit=meta["source_commit"],
+                          project=project, default_engine=getattr(args, "default_engine", None))
     else:
         origin = args.config.resolve()
         raw = origin.read_bytes()
-        cfg = Config.load(origin)
+        project = vendor.project_root(origin.parent)
+        cfg = Config.load(origin, project=project, default_engine=getattr(args, "default_engine", None))
         if getattr(args, "default_engine", None) and cfg.engine != args.default_engine:
             raise TuneError(f"use a configuration explicitly setting engine={args.default_engine}")
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
@@ -98,13 +101,16 @@ def execute(args):
             print(f"Run already completed. See {root / 'report.md'}")
             return
         control = Control(root, getattr(args, "stop_event", None))
+        smoke = args.mode == "doctor" and getattr(args, "smoke", False)
         if cfg.engine == "rsinfer":
             from .rsinfer_backend import RSInferRunner
-            runner = RSInferRunner(cfg, PROJECT, root, control)
+            runner = RSInferRunner(cfg, project, root, control)
         else:
-            runner = Runner(cfg, PROJECT, root, control)
+            runner = Runner(cfg, project, root, control)
         sources = None
         try:
+            if smoke and cfg.engine != "rsinfer":
+                raise TuneError("doctor --smoke is only available for RSInfer")
             for task in cfg.tasks:
                 if task.manual_actions and not cfg.profile.enabled:
                     raise TuneError("manual kernel candidates also require serving profile engagement")
@@ -118,7 +124,7 @@ def execute(args):
             with runner.gpu_reservation(pinned):
                 try:
                     control.check()
-                    sources = Sources(cfg, root)
+                    sources = Sources(cfg, root, check=control.check)
                     sig, out = runner.guarded("preflight", root / "preflight", lambda d: runner.doctor(sources.base, d))
                     write_json(root / "doctor.json", {"commit": sources.base.commit, "gpus": sig["gpus"],
                                                      "preflight_dir": str(out)})
@@ -128,7 +134,13 @@ def execute(args):
                         with community_refresh(cfg, root):
                             campaign.run()
                     else:
-                        control.event("preflight-passed", state="completed", message="no ranking or benchmark was run")
+                        if smoke:
+                            proof, _ = runner.guarded("rsinfer-smoke", root / "smoke", lambda d:
+                                runner.smoke(sources.base, d))
+                            write_json(root / "smoke.json", proof)
+                        control.event("preflight-passed", state="completed", message=(
+                            "serving/Identity smoke passed; no promotion evidence" if smoke else
+                            "no ranking or benchmark was run"))
                 finally:
                     if sources:
                         errors = sources.close()
@@ -197,7 +209,11 @@ def rsinfer_main():
     return main(prog="rsinfer-tune", default_engine="rsinfer")
 
 
-def main(argv=None, *, prog="sglang-tune", default_engine=None):
+def sglang_main():
+    return main(prog="sglang-tune", default_engine="sglang")
+
+
+def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     parser = argparse.ArgumentParser(prog=prog, description="Resumable RSInfer/SGLang tuning on L20/H20")
     modes = parser.add_subparsers(dest="mode", required=True)
     for mode in ("doctor", "run", "resume"):
@@ -205,6 +221,9 @@ def main(argv=None, *, prog="sglang-tune", default_engine=None):
         command.add_argument("run_dir" if mode == "resume" else "config", type=Path)
         command.add_argument("--allow-model-code", action="store_true",
                              help="allow model-authored patches only on a disposable dedicated worker")
+        if mode == "doctor":
+            command.add_argument("--smoke", action="store_true",
+                                 help="also cold-start RSInfer and verify the serving/Identity protocol")
     status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--watch", action="store_true")
@@ -238,8 +257,9 @@ def main(argv=None, *, prog="sglang-tune", default_engine=None):
         elif args.mode == "analyze-trace":
             print(json.dumps(read_trace(args.sqlite, top=args.top), indent=2, ensure_ascii=False))
         elif args.mode == "upstream":
-            value = (vendor.status(PROJECT) if args.action == "status" else
-                     vendor.update(PROJECT, args.ref, apply=args.apply))
+            project = vendor.project_root(Path.cwd())
+            value = (vendor.status(project) if args.action == "status" else
+                     vendor.update(project, args.ref, apply=args.apply))
             print(json.dumps(value, indent=2, ensure_ascii=False))
         elif args.mode == "knowledge":
             def check():

@@ -6,6 +6,7 @@ not installed there. The controller validates the workload counts again.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -41,6 +42,15 @@ def parse_prompts(path):
     if not isinstance(rows, list) or len(rows) < 2 or any(not isinstance(p, str) or not p.strip() for p in rows):
         raise ValueError("prompts must contain at least two non-empty strings")
     return rows
+
+
+def workload_digest(inputs, rows):
+    """Bind the exact requests and the observed per-request token lengths, not just totals."""
+    digest = hashlib.sha256()
+    for prompt, row in zip(inputs, rows):
+        digest.update(json.dumps([prompt, row["input"], row["output"]], ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8") + b"\n")
+    return digest.hexdigest()
 
 
 def streamed_completion(url, model, identity, prompt, tokens, timeout, on_first=None):
@@ -93,7 +103,8 @@ def streamed_completion(url, model, identity, prompt, tokens, timeout, on_first=
                 prompt_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
                 if (reason != "length" or msg.get("engine_finish_reason") != "length"
                         or msg.get("engine_identities") != [identity] or type(prompt_tokens) is not int
-                        or prompt_tokens <= 0 or type(output_tokens) is not int or output_tokens != tokens):
+                        or prompt_tokens <= 0 or type(output_tokens) is not int or output_tokens != tokens
+                        or usage.get("total_tokens") != prompt_tokens + output_tokens):
                     raise RuntimeError("RSInfer completion usage, finish reason or engine identities changed")
                 final_at = stamp
     if not done or final_at is None or first is None or last <= first:
@@ -148,6 +159,7 @@ def bench(args):
     p99 = lambda k: sorted(row[k] for row in rows)[math.ceil(len(rows)*0.99) - 1]
     mean = lambda k: statistics.mean(r[k] for r in rows)
     return {"backend": "rsinfer", "engine_identity": args.identity, "completed": len(rows),
+            "workload_sha256": workload_digest(inputs, rows),
             "total_input_tokens": sum(r["input"] for r in rows), "total_output_tokens": output,
             "duration": elapsed, "request_throughput": len(rows)/elapsed, "output_throughput": output/elapsed,
             "mean_ttft_ms": mean("ttft"), "p99_ttft_ms": p99("ttft"),

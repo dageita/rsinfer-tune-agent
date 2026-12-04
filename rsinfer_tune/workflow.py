@@ -30,7 +30,7 @@ def marker_pattern(marker):
 
 
 class Campaign:
-    VERSION = 3
+    VERSION = 4
 
     def __init__(self, cfg, sources, runner, root, signature, planner=None):
         self.cfg, self.sources, self.runner, self.root = cfg, sources, runner, root

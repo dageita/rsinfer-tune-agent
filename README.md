@@ -1,4 +1,4 @@
-# RSInfer Tune Agent · NVIDIA L20 / H20
+# rsinfer_tune v0.4.0 · NVIDIA L20 / H20
 
 把原 SGLang 调优控制器改造成 **以 RSInfer 作为实际 serving 引擎** 的调优仓库。它使用 RSInfer 的 Unit、控制面与 runtime Identity 做热变更校验，仍用独立、干净的 serving 实例决定是否晋升候选。RSInfer 上游在 **`third_party/RSInfer` Git submodule**，不在该目录直接生成调优补丁。
 
@@ -16,7 +16,7 @@
 
 ## 1. 上手：准备上游、模型和环境
 
-从本仓库根目录：
+解压交付包（保留 `.git`）或克隆 `rsinfer_tune` 仓库后，从其根目录：
 
 ```bash
 git submodule update --init -- third_party/RSInfer
@@ -40,10 +40,12 @@ python3 -m rsinfer_tune upstream status
 cp configs/rsinfer-l20.example.json configs/rsinfer-l20.local.json
 # 修改 python、model_path、gpu_count、workloads 和必要的上下文/显存参数
 python3 -m rsinfer_tune doctor configs/rsinfer-l20.local.json
+# 可选：用目标 GPU 真实起停一次、检查 HTTP Identity 和完整返回；不产出晋升数据。
+python3 -m rsinfer_tune doctor configs/rsinfer-l20.local.json --smoke
 python3 -m rsinfer_tune run configs/rsinfer-l20.local.json
 ```
 
-另有 `configs/rsinfer-h20.example.json` 和 `configs/rsinfer-mlperf-h20.example.json`。后者示范 Serving + LoadGen Server 放在同一矩阵，吞吐和延迟门禁分别起作用。模型目录、seed、数据、依赖、UUID 等在 run 级冻结；`doctor` 验证配置、source/unit 与拓扑，但不打开一个运行中的 serving 实例。
+另有 `configs/rsinfer-h20.example.json` 和 `configs/rsinfer-mlperf-h20.example.json`。后者示范 Serving + LoadGen Server 放在同一矩阵，吞吐和延迟门禁分别起作用。模型目录、seed、数据、依赖、UUID 等在 run 级冻结；默认 `doctor` 只验证配置、source/unit 和拓扑。`--smoke` 在私有实例上额外跑贪心探针和两条短 streaming 请求。每条腿结束后先停掉该私有实例；`timeouts.shutdown` 默认 120 秒（RSInfer GPU worker 的退出可能较慢）。不能确认清理时暂停，而不是继续采纳下一腿。
 
 ```bash
 python3 -m rsinfer_tune status /path/to/run-dir --watch
@@ -55,7 +57,7 @@ python3 -m rsinfer_tune resume /path/to/run-dir
 
 ## 2. 测量与晋升
 
-- **Serving**：客户端直接使用 RSInfer `/v1/completions`（不是把 `sglang.bench_serving` 偷换到 RSInfer）。接受带预期 identity header/终态、真实 token usage、固定生成长度的完整 SSE；没有结束包、出现跨 identity 响应或请求数减少就拒绝。可用固定 seed 合成文本（`input_len` 是目标词数，不是输入 token 数）或 `prompts_path` 的 JSON 字符串数组。记录实际输入/输出 tokens、吞吐、mean/P99 TTFT、mean/P99 TPOT、P99 E2E。采样语义对所有腿固定；TTFT/TPOT 从 streaming 事件观察，非内部 kernel 指标。
+- **Serving**：客户端直接使用 RSInfer `/v1/completions`。接受带预期 identity header/终态、真实 token usage、固定生成长度的完整 SSE；没有结束包、出现跨 identity 响应或请求数减少就拒绝。可用固定 seed 合成文本（`input_len` 是目标词数，不是输入 token 数）或 `prompts_path` 的 JSON 字符串数组。对比还核对有序 prompt 与每条请求 token 数的指纹，避免仅靠总数判定等价。记录吞吐、mean/P99 TTFT、mean/P99 TPOT 与 P99 E2E。TTFT/TPOT 从 streaming 事件观察，非内部 kernel 指标。
 - **MLPerf**：RSInfer 版内置 LoadGen SUT 适配或可信外部 harness；`Server` / `Offline` 的 `PerformanceOnly` CPU 客户端。正式测量只读同设置、无错误的 VALID 原生 summary/detail；profile 抓取可以保存 INVALID 噪声/耗时证据，但不计收益。MLPerf Server 可重点看 TTFT/TPOT，Offline 可看 samples/tokens/s。用自己的 prompts、到达率、长短复试与 SLO；示例不是官方提交、准确率或合规认证。
 - **A/B → ABA**：A/B 通过才进入独立 ABA；B 必须分别超出两个 A 的阈值，同时通过 SLO、负载等价、parity 和波动守门。最终按 `final_blocks` 用完整负载与原始 baseline 复测，不达标就回原版。不要用太少请求推断 P99。RSInfer parity 比较 greedy **text、usage 和结束原因**，不宣称 token-id 同一（现有 HTTP API 不返回 token ids）；算子数值合同独立执行。
 - **热变更与冷基准**：开启 `rsinfer.live_probe` 时，用私有引擎静态检查并预览 action ladder；只有不涉及进程/框架重启、控制面替换、拓扑或显式状态操作的计划进入 live apply。要求新 identity 收据、live parity、反向 apply 恢复原 identity 与 parity。不能安全热改时留下 `cold-only` 原因，仍可在干净实例继续验证。热变更数据永不晋升，冷测前后检查 identity 与进程 roster。
@@ -101,4 +103,4 @@ python3 -m unittest discover -s tests -v
 /path/to/rsinfer-cpu-venv/bin/python scripts/smoke_rsinfer_cpu.py
 ```
 
-旧版 `python3 -m sglang_tune` 和 SGLang 模板保留，但 v2 checkpoint 不能当作 v3 run 恢复。**本机没有 L20/H20：真实 GPU 上的 FlashInfer/Triton 路径、Nsight 捕获、LoadGen SLO 与最终收益必须实测。** CPU smoke 只验证真实上游启动、HTTP/Identity、源码/配置热更新与回退协议。
+`rsinfer_tune` 是主包；`python3 -m sglang_tune` 和旧 SGLang 示例只作为迁移入口。旧配置若直接引用原 evaluator 路径，需把路径前缀改为 `rsinfer_tune/evaluators/`。checkpoint 校验控制器代码与格式，旧版实验应使用原版控制器恢复，不自动迁移。**本机没有 L20/H20：真实 GPU 上的 FlashInfer/Triton 路径、Nsight 捕获、LoadGen SLO 与最终收益必须实测。** CPU smoke 只验证真实上游启动、HTTP/Identity、源码/配置热更新与回退协议。

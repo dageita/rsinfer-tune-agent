@@ -18,13 +18,13 @@ from types import SimpleNamespace
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 
-from sglang_tune.config import Config
-from sglang_tune.control import Control
-from sglang_tune.gpu import Monitor
-from sglang_tune.rsinfer_backend import RSInferRunner
-from sglang_tune.runner import digest, model_files
-from sglang_tune.source import Sources
-from sglang_tune.workflow import Variant
+from rsinfer_tune.config import Config
+from rsinfer_tune.control import Control
+from rsinfer_tune.gpu import Monitor
+from rsinfer_tune.rsinfer_backend import RSInferRunner
+from rsinfer_tune.runner import digest, model_files
+from rsinfer_tune.source import Sources
+from rsinfer_tune.workflow import Variant
 
 
 class CPUFixture(RSInferRunner):

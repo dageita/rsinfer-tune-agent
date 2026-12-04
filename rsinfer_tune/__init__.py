@@ -1,1 +1,1 @@
-"""RSInfer tuning CLI namespace (shared controller: sglang_tune)."""
+"""RSInfer performance experiments and evidence-gated tuning."""

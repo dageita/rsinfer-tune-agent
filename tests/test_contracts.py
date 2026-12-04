@@ -11,12 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang_tune.common import TuneError, process, strict_json
-from sglang_tune.config import Config, METRICS, Policy, Task, Workload
-from sglang_tune.measure import compare_kernel, compare_serving, kernel_sample, serving_sample
-from sglang_tune.profile import marker_present, proves_engagement, read_trace, shortlist
-from sglang_tune.source import validate_action
-from sglang_tune.workflow import marker_pattern
+from rsinfer_tune.common import TuneError, process, strict_json
+from rsinfer_tune.config import Config, METRICS, Policy, Task, Workload
+from rsinfer_tune.measure import compare_kernel, compare_serving, kernel_sample, serving_sample
+from rsinfer_tune.profile import marker_present, proves_engagement, read_trace, shortlist
+from rsinfer_tune.source import validate_action
+from rsinfer_tune.workflow import marker_pattern
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,7 +123,7 @@ class Contracts(unittest.TestCase):
             compare_serving([[a, b, b, a]], self.cfg)
 
     def test_process_group_permission_fallback_reaps_launcher(self):
-        with mock.patch("sglang_tune.common.os.killpg", side_effect=PermissionError):
+        with mock.patch("rsinfer_tune.common.os.killpg", side_effect=PermissionError):
             with process([sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.path,
                          env=None, log=self.path / "child.log") as p:
                 self.assertIsNone(p.poll())

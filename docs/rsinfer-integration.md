@@ -2,11 +2,14 @@
 
 审阅版本为 upstream `f4227d713cebedd4a58822e07836e9708210d9ca`，2026-12-03 提交。上游按 Apache-2.0 分发，保留它的 LICENSE、内部第三方声明和原始源码。RSInfer 作为 Git 子模块，不复制/融合到控制器包。
 
+关键区别是**调优边界跟 Unit，而不是任意 Python 文件；运行证据跟 RSInfer Identity，而不只跟 commit**。一次试验由调优控制器持有源码基线和候选工作树。RSInfer 控制面再根据其拓扑、配置和源码快照，判定状态是否能保留、是否需要重录 CUDA Graph。我们只在私有实例内测试可逆更新；性能晋升继续用独立新起的对照实例，避免依赖先前热更或缓存状态。
+
 ## 和 SGLang 前版的关键差异
 
 | 上游事实/入口 | 本仓库选型 |
 |---|---|
 | `deploy/rsinfer.py` 是独立 serving launcher，有 `serve`、`status`、`stop`，运行目录含拓扑、配置、事务与快照。 | Backend 使用真实 launcher 的 `--source` 指定独立 Git checkout；快照只允许 Git 追踪内容。禁止把 SGLang flags 和 kernel 路径注入 RSInfer。 |
+| GPU 实例的停止可能比小型 CPU 实例慢。 | 配置独立的 `timeouts.shutdown`，测量结束验证、清理均在 GPU 租约内进行。`doctor --smoke` 可先验证目标机的冷起/响应/清理，而不是把 Python import 成功当作服务可用。 |
 | `engine/framework.toml` 定义框架与 Unit 边界；`core.deps` 根据 config binding、Unit 依赖等推导 reload、图刷新、状态操作及重启。 | 候选只动声明的 worker kernel Logic Unit 和预批准的配置。持久状态保留不是 Agent 猜测：dry-run 判断能否做可逆 live probe，调用 `--wait-empty`，不用 `--force`。 |
 | `control check/apply/status/logs` 提供可观测候选 Identity、事务收据和部署状态。 | 在单独私有实验实例按“check → plan → commit → reverse commit”验证一致性。复验对照却从独立冷启动开始，规避 allocator/cache 迁移历史。源码 Git SHA 与引擎 Identity 都保存，二者不能互相替代。 |
 | HTTP frontend 的 `/v1/completions` 提供 `x-engine-identity`、终态 `engine_identities`、`usage`；没有 SGLang 版 `/generate` 或 GPU profile 的 start/stop HTTP。 | 原生 SSE client 和 MLPerf SUT 绑定 Identity；Nsight 用交互会话捕获预热后的实际 workload。不伪造缺失 token ids 或 profiler 端点。 |

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from .common import TuneError
 from .source import git
@@ -9,6 +10,23 @@ from .source import git
 PATH = "third_party/RSInfer"
 REMOTE = "https://github.com/open-agent-infra/RSInfer.git"
 SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def project_root(hint):
+    """Find this superproject even when the CLI lives in site-packages."""
+    package_parent = Path(__file__).resolve().parents[1]
+    for candidate in dict.fromkeys((package_parent, Path(hint).resolve(), *Path(hint).resolve().parents,
+                                    Path.cwd(), *Path.cwd().parents)):
+        manifest = candidate / ".gitmodules"
+        if not manifest.is_file():
+            continue
+        try:
+            path = git(candidate, "config", "--file", manifest, "--get", "submodule.rsinfer.path").strip()
+            if path == PATH:
+                return candidate
+        except TuneError:
+            continue
+    return package_parent
 
 
 def pinned(root):
@@ -21,7 +39,7 @@ def pinned(root):
             raise TuneError("invalid RSInfer Git link")
         return sha
     except (IndexError, TuneError) as error:
-        raise TuneError("cannot resolve RSInfer pin: use the Git project, or supply source_repo "
+        raise TuneError("cannot resolve RSInfer pin: use or work inside the Git project, or supply source_repo "
                         "and a full source_commit for an explicit checkout") from error
 
 
@@ -56,5 +74,5 @@ def update(root, target, *, apply=False):
             git(child, "cat-file", "-e", f"{found}:{contract}")
         git(child, "checkout", "--detach", found)
         git(root, "add", "--", PATH)
-    return {**old, "target": target, "upstream": found, "summary": shortlog,
+    return {**status(root), "target": target, "upstream": found, "summary": shortlog,
             "pin_changed": found != old["committed"], "staged_update": apply and found != old["committed"]}

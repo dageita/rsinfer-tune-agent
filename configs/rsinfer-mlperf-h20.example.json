@@ -72,7 +72,7 @@
       "mlperf": {
         "argv": [
           "{python}",
-          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "{project}/rsinfer_tune/evaluators/mlperf_http.py",
           "--base-url",
           "{base_url}",
           "--out",
@@ -90,7 +90,7 @@
         ],
         "confirmation_argv": [
           "{python}",
-          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "{project}/rsinfer_tune/evaluators/mlperf_http.py",
           "--base-url",
           "{base_url}",
           "--out",
@@ -108,7 +108,7 @@
         ],
         "profile_argv": [
           "{python}",
-          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "{project}/rsinfer_tune/evaluators/mlperf_http.py",
           "--base-url",
           "{base_url}",
           "--out",
@@ -182,11 +182,11 @@
       },
       "evaluator": [
         "{python}",
-        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py"
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py"
       ],
       "ncu_command": [
         "{python}",
-        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py",
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py",
         "--profile-shape",
         "mixed"
       ],

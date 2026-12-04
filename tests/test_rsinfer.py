@@ -14,13 +14,14 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from sglang_tune.cli import execute
-from sglang_tune.common import TuneError
-from sglang_tune.config import Config
-from sglang_tune.evaluators.rsinfer_http import streamed_completion
-from sglang_tune.rsinfer_backend import RSInferRunner, live_skip
-from sglang_tune.source import git
-from sglang_tune.vendor import pinned
+from rsinfer_tune.cli import execute
+from rsinfer_tune.common import TuneError
+from rsinfer_tune.config import Config
+from rsinfer_tune.evaluators.rsinfer_http import streamed_completion, workload_digest
+from rsinfer_tune.measure import _counts
+from rsinfer_tune.rsinfer_backend import RSInferRunner, live_skip
+from rsinfer_tune.source import git
+from rsinfer_tune import vendor
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -33,7 +34,7 @@ class RSInferContracts(unittest.TestCase):
         for name in ("rsinfer-l20", "rsinfer-h20", "rsinfer-mlperf-h20"):
             cfg = Config.load(ROOT / "configs" / (name + ".example.json"))
             self.assertEqual(cfg.engine, "rsinfer")
-            self.assertEqual(cfg.source_commit, pinned(ROOT))
+            self.assertEqual(cfg.source_commit, vendor.pinned(ROOT))
             self.assertEqual(cfg.tasks[0].unit, "kernels.triton")
 
     def test_cold_only_live_plan(self):
@@ -57,10 +58,57 @@ class RSInferContracts(unittest.TestCase):
             b'"engine_identities":["expected","mutated"],"usage":{"prompt_tokens":2,"completion_tokens":2}}\n',
             b'data: [DONE]\n',
         ])
-        with mock.patch("sglang_tune.evaluators.rsinfer_http.build_opener") as opener:
+        with mock.patch("rsinfer_tune.evaluators.rsinfer_http.build_opener") as opener:
             opener.return_value.open.return_value = response
             with self.assertRaisesRegex(RuntimeError, "engine identities"):
                 streamed_completion("http://127.0.0.1:30000", "model", "expected", "p", 2, 10)
+
+    def test_workload_fingerprint_rejects_same_total_different_requests(self):
+        first = [{"input": 3, "output": 2}, {"input": 5, "output": 2}]
+        second = list(reversed(first))
+        counts = {"backend": "rsinfer", "completed": 2, "total_input_tokens": 8, "total_output_tokens": 4}
+        a = dict(counts, workload_sha256=workload_digest(["one", "two"], first))
+        b = dict(counts, workload_sha256=workload_digest(["one", "two"], second))
+        _counts([a, a])
+        with self.assertRaisesRegex(TuneError, "exact prompts or per-request"):
+            _counts([a, b])
+
+    def test_submodule_sync_keeps_committed_pin_until_reviewed(self):
+        with tempfile.TemporaryDirectory(prefix="rsi-pin-") as tmp:
+            root = Path(tmp).resolve()
+            upstream, project = root / "remote", root / "project"
+            for repo in (upstream, project):
+                repo.mkdir()
+                git(repo, "init", "--quiet", "--initial-branch=master")
+            def commit(repo, name):
+                git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", name)
+                return git(repo, "rev-parse", "HEAD").strip()
+            for relative in ("deploy/rsinfer.py", "engine/framework.toml", "engine/core/control/client.py"):
+                f = upstream / relative
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("# contract\n")
+            git(upstream, "add", ".")
+            old = commit(upstream, "base")
+            git(project, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "rsinfer",
+                str(upstream), vendor.PATH)
+            commit(project, "pin")
+            (upstream / "deploy/rsinfer.py").write_text("# new\n")
+            git(upstream, "add", ".")
+            new = commit(upstream, "upstream change")
+            self.assertEqual(vendor.pinned(project), old)
+            with mock.patch.object(vendor, "REMOTE", str(upstream)):
+                dirty = project / vendor.PATH / "local.txt"
+                dirty.write_text("untracked user data")
+                with self.assertRaisesRegex(TuneError, "dirty"):
+                    vendor.update(project, "master", apply=True)
+                dirty.unlink()
+                review = vendor.update(project, "master")
+                self.assertEqual((review["upstream"], review["staged"], review["checked_out"]), (new, old, old))
+                staged = vendor.update(project, "master", apply=True)
+                self.assertEqual((staged["committed"], staged["staged"], staged["checked_out"]), (old, new, new))
+                self.assertEqual(vendor.pinned(project), old)
+            commit(project, "reviewed submodule change")
+            self.assertEqual(vendor.pinned(project), new)
 
 
 class RSInferCampaign(unittest.TestCase):
@@ -105,18 +153,22 @@ esac
             "parity_tokens": 4, "parity_prompts": ["stable prompt"],
             "workloads": [{"id":"probe","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 16,"warmup": 1}],
             "gpu_watch": {"poll_s":0.1,"clean_polls":1,"wait_timeout_s":4},
-            "timeouts": {"startup":6,"http":4,"doctor":6,"bench":6,"profile":5,"mutation":8},
+            "timeouts": {"startup":6,"shutdown":7,"http":4,"doctor":6,"bench":6,"profile":5,"mutation":8},
             "output_dir":str(root/"runs"),"lock_dir":str(root/"locks"),
         }))
         env = dict(os.environ, PATH=str(tool_bin) + os.pathsep + os.environ["PATH"])
         env.pop("CUDA_VISIBLE_DEVICES", None)
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sglang_tune.runner.platform.system", return_value="Linux"), \
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
                 mock.patch.object(RSInferRunner, "import_probe", 'print("{\\"stub\\":true}")'), \
                 mock.patch.object(RSInferRunner, "cuda_ordinal_probe", 'import os; assert os.environ["CUDA_VISIBLE_DEVICES"]=="0"'), \
                 mock.patch.object(RSInferRunner, "_is_owned_worker", return_value=True), \
-                mock.patch("sglang_tune.rsinfer_backend.UNIT_PROBE", 'print("fixture no tasks")'), \
+                mock.patch("rsinfer_tune.rsinfer_backend.UNIT_PROBE", 'print("fixture no tasks")'), \
                 contextlib.redirect_stdout(io.StringIO()):
+            execute(Namespace(mode="doctor", config=config, allow_model_code=False, smoke=True))
             execute(Namespace(mode="run", config=config, allow_model_code=False))
+        doctor, = (root / "runs").glob("doctor-*")
+        self.assertEqual(json.loads((doctor / "smoke.json").read_text())["completed_requests"], 2)
+        self.assertFalse((doctor / "candidate_pool").exists())
         directory, = (root / "runs").glob("run-*")
         report = json.loads((directory/"report.json").read_text())
         self.assertEqual(report["status"], "improved", report)
@@ -128,6 +180,8 @@ esac
         leg = json.loads((directory/"trials/t001-config/ab/block-01/b1/probe/sample.json").read_text())
         self.assertEqual(leg["backend"], "rsinfer")
         self.assertIn("engine_identity", leg)
+        self.assertRegex(leg["workload_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual((directory/"trials/t001-config/ab/block-01/b1/probe/rsinfer-run/stop-timeout.txt").read_text(), "7")
         self.assertTrue((directory/"profiles/baseline/probe/trace.sqlite").is_file())
         self.assertTrue((directory/"profiles/after-t001-config/probe/trace.sqlite").is_file())
         subprocess.run(["bash", "-n", directory / "delivery/launch.sh"], check=True)

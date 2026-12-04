@@ -8,12 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from sglang_tune import knowledge
-from sglang_tune.common import TuneError
-from sglang_tune.config import Policy, Workload
-from sglang_tune.measure import compare_serving
-from sglang_tune.mlperf import read_mlperf
-from sglang_tune.profile import read_trace
+from rsinfer_tune import knowledge
+from rsinfer_tune.common import TuneError
+from rsinfer_tune.config import Policy, Workload
+from rsinfer_tune.measure import compare_serving
+from rsinfer_tune.mlperf import read_mlperf
+from rsinfer_tune.profile import read_trace
 
 from test_contracts import serving_metrics
 
@@ -109,7 +109,7 @@ class Protocols(unittest.TestCase):
         self.assertEqual(len(calls), size)
         cfg = SimpleNamespace(gpu_product="L20", knowledge=SimpleNamespace(directory=self.path))
         from unittest import mock
-        with mock.patch("sglang_tune.knowledge.scope", return_value="fixed"):
+        with mock.patch("rsinfer_tune.knowledge.scope", return_value="fixed"):
             self.assertEqual(knowledge.retrieve(cfg, {})["gpu_wiki"], [])
             cfg.gpu_product = "H20"
             self.assertEqual(knowledge.retrieve(cfg, {})["gpu_wiki"][0]["arch"], "hopper")

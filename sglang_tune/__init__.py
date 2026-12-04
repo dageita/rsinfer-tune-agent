@@ -1,1 +1,1 @@
-"""Evidence-gated SGLang serving optimizer."""
+"""Compatibility entry point for the earlier SGLang controller."""

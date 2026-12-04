@@ -52,11 +52,15 @@ def ident(cfg, source):
 if a.action == "serve":
     config = {"weights.path": a.model, "frontend.model": a.served_model_name, "frontend.http_bind": a.host,
               "frontend.tokenizer_path": a.tokenizer or a.model,
-              "frontend.http_port": int(a.port), "model.dtype": a.dtype, "sched.domains": len(a.gpus.split(","))}
+              "frontend.http_port": int(a.port), "model.dtype": a.dtype, "sched.domains": len(a.gpus.split(",")),
+              "batch.max_rows": int(a.max_rows), "batch.max_context_len": int(a.max_context),
+              "holder.mem_fraction": float(a.mem_fraction), "plan.cuda_graph": a.cuda_graph}
     config.update({k: json.loads(v) for k, v in (x.split("=", 1) for x in a.set)})
     save(root / "config.json", config)
+    ranks = len(a.gpus.split(","))
     save(root / "topology.json", {"placement": [{"device": int(gpu), "rank": i}
-                                                for i, gpu in enumerate(a.gpus.split(","))]})
+                                                for i, gpu in enumerate(a.gpus.split(","))],
+                                 "mesh": {"dims": {"tp": 1} if ranks == 1 else {"dp": ranks}}})
     if a.dry_run:
         sys.exit(0)
     save(state, {"identity": ident(config, a.source), "config": config, "source": a.source, "pid": os.getpid(),
@@ -101,6 +105,7 @@ if a.action == "serve":
 
     HTTPServer((a.host, int(a.port)), Handler).serve_forever()
 elif a.action == "stop":
+    (root / "stop-timeout.txt").write_text(a.timeout)
     if state.is_file() and not (root / "stopped").exists():
         try:
             os.kill(read(state)["pid"], signal.SIGTERM)
@@ -113,7 +118,8 @@ else:
     st = read(state)
     if a.command == "status":
         print(json.dumps({"identity": st["identity"], "busy": False, "queued": 0, "recovery_required": False,
-                          "procs": [{"proc":"host-a/" + role + "/0", "state": "RUNNING", "local_pid": st["pid"]}
+                          "procs": [{"proc":"host-a/" + role + "/0", "state": "RUNNING", "local_pid": st["pid"],
+                                     "identity": st["identity"]}
                                     for role in ("worker","frontend","sched")]}))
     elif a.command == "logs":
         print(json.dumps({"changes": []}))

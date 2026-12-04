@@ -461,20 +461,23 @@ class Config:
     rsinfer: RSInferSettings | None
 
     @classmethod
-    def load(cls, path: Path, *, base_dir=None, pinned_commit=None):
+    def load(cls, path: Path, *, base_dir=None, pinned_commit=None, project=None, default_engine=None):
         path = path.resolve()
         raw = strict_json(path.read_text(encoding="utf-8"))
         obj(raw, "config", cls.__dataclass_fields__.keys() - {"config_dir"},
             ("python", "model_path", "gpu_product",
              "workloads", "parity_prompts"))
         base = Path(base_dir) if base_dir is not None else path.parent
-        engine = raw.get("engine", "sglang")
+        engine = raw.get("engine", default_engine or "sglang")
         if engine not in ("rsinfer", "sglang"):
             raise TuneError("engine must be rsinfer or sglang")
         settings = RSInferSettings.parse(raw.get("rsinfer", {}), base) if engine == "rsinfer" else None
         if engine == "sglang" and "rsinfer" in raw:
             raise TuneError("RSInfer settings require engine=rsinfer")
-        vendor = Path(__file__).resolve().parents[1] / "third_party" / "RSInfer"
+        from .vendor import PATH as RSINFER_PATH, pinned, project_root
+
+        project = project or project_root(base)
+        vendor = project / RSINFER_PATH
         commit = raw.get("source_commit", "pinned" if settings else None)
         source = _p(base, raw["source_repo"]) if "source_repo" in raw else vendor
         if engine == "sglang" and "source_repo" not in raw:
@@ -482,8 +485,7 @@ class Config:
         if engine == "rsinfer" and commit == "pinned":
             if source != vendor:
                 raise TuneError("source_commit=pinned uses the project's RSInfer submodule; custom source_repo needs full SHA")
-            from .vendor import pinned
-            commit = pinned_commit or pinned(vendor.parent.parent)
+            commit = pinned_commit or pinned(project)
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise TuneError("source_commit must be a full, lowercase Git commit hash")
         product = raw["gpu_product"]
@@ -505,6 +507,10 @@ class Config:
             raise TuneError("RSInfer has a dedicated HTTP bench client; remove bench_module")
         workloads = tuple(Workload.parse(x, base, engine) for x in
                           seq(raw["workloads"], "workloads", minimum=1, maximum=12))
+        parity_tokens = _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128)
+        if settings and (parity_tokens >= settings.max_context or any(
+                not w.mlperf and w.output_len >= settings.max_context for w in workloads)):
+            raise TuneError("RSInfer max_context must leave room for prompt tokens")
         ids = [w.id for w in workloads]
         _distinct(ids, "workload id")
         p_raw = obj(raw.get("policy", {}), "policy")
@@ -544,7 +550,7 @@ class Config:
             raise TuneError("sgl-kernel sources require build and built_pythonpaths (no installed-wheel fallback)")
         if settings and (build or built_paths):
             raise TuneError("RSInfer builds native Units with its declared build hooks, not build/built_pythonpaths")
-        defaults = {"startup": 900, "bench": 2400, "http": 60, "profile": 300,
+        defaults = {"startup": 900, "shutdown": 120, "bench": 2400, "http": 60, "profile": 300,
                     "build": 1800, "kernel": 600, "ncu": 300, "doctor": 180, "mutation": 600}
         times = {**defaults, **obj(raw.get("timeouts", {}), "timeouts", defaults)}
         # Preserve the venv path (resolving its python symlink can silently bypass the venv).
@@ -558,7 +564,7 @@ class Config:
                    module, flags, sweeps, workloads,
                    tuple(string(p, "parity prompt", 2000) for p in
                          seq(raw["parity_prompts"], "parity_prompts", minimum=1, maximum=32)),
-                   _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128), policy,
+                   parity_tokens, policy,
                    Profile.parse(raw.get("profile", {}), ids, policy.primary),
                    LLM.parse(raw.get("llm", {})), tasks, out,
                    _p(base, raw.get("lock_dir", "/tmp/sglang-tune-locks")),

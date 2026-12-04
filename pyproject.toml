@@ -3,16 +3,16 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rsinfer-tune-agent"
-version = "0.3.0"
+name = "rsinfer-tune"
+version = "0.4.0"
 description = "Evidence-gated RSInfer optimization with reversible Unit probes"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
-sglang-tune = "sglang_tune.cli:main"
-rsinfer-tune = "sglang_tune.cli:rsinfer_main"
+sglang-tune = "rsinfer_tune.cli:sglang_main"
+rsinfer-tune = "rsinfer_tune.cli:rsinfer_main"
 
 [tool.setuptools.packages.find]
 include = ["sglang_tune*", "rsinfer_tune*"]

@@ -106,11 +106,11 @@
       },
       "evaluator": [
         "{python}",
-        "{project}/sglang_tune/evaluators/triton_decode.py"
+        "{project}/rsinfer_tune/evaluators/triton_decode.py"
       ],
       "ncu_command": [
         "{python}",
-        "{project}/sglang_tune/evaluators/triton_decode.py",
+        "{project}/rsinfer_tune/evaluators/triton_decode.py",
         "--profile-shape",
         "bs16-main"
       ],

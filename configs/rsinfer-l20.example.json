@@ -118,11 +118,11 @@
       },
       "evaluator": [
         "{python}",
-        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py"
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py"
       ],
       "ncu_command": [
         "{python}",
-        "{project}/sglang_tune/evaluators/rsinfer_kv_indices.py",
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py",
         "--profile-shape",
         "mixed"
       ],

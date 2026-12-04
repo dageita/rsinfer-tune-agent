@@ -1,3 +1,3 @@
-from sglang_tune.cli import main
+from .cli import rsinfer_main
 
-raise SystemExit(main(prog="rsinfer-tune", default_engine="rsinfer"))
+raise SystemExit(rsinfer_main())

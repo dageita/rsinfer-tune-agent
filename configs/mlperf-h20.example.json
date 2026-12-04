@@ -32,7 +32,7 @@
         "scenario": "Server",
         "argv": [
           "{python}",
-          "{project}/sglang_tune/evaluators/mlperf_http.py",
+          "{project}/rsinfer_tune/evaluators/mlperf_http.py",
           "--base-url",
           "{base_url}",
           "--out",

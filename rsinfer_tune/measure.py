@@ -48,6 +48,10 @@ def _counts(samples):
     if any(tuple(x[k] for k in COUNTS) != tuple(samples[0][k] for k in COUNTS)
            for x in samples):
         raise TuneError("compared legs did not process the same request and token counts")
+    if any(x.get("backend") == "rsinfer" for x in samples):
+        expected = samples[0].get("workload_sha256")
+        if not expected or any(x.get("workload_sha256") != expected for x in samples):
+            raise TuneError("RSInfer legs changed exact prompts or per-request token counts")
 
 
 def _match_load(samples, w):

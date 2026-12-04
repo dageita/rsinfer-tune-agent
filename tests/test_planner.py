@@ -5,9 +5,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from sglang_tune.common import TuneError
-from sglang_tune.config import LLM
-from sglang_tune.planner import Planner
+from rsinfer_tune.common import TuneError
+from rsinfer_tune.config import LLM
+from rsinfer_tune.planner import Planner
 
 
 class PlannerTest(unittest.TestCase):

@@ -12,11 +12,12 @@ import shutil
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .common import TuneError, canonical, obj, process, run, strict_json, write_json
+from .evaluators.rsinfer_http import parse_prompts
 from .gpu import Contaminated, GPUUnavailable
 from .measure import serving_sample
 from .profile import read_trace
@@ -24,7 +25,7 @@ from .runner import Runner, digest, model_files
 from .source import git
 
 LAUNCHER = "deploy/rsinfer.py"
-BENCH = "sglang_tune/evaluators/rsinfer_http.py"
+BENCH = Path(__file__).parent / "evaluators/rsinfer_http.py"
 IDENTITY = re.compile(r"[0-9a-f]{16}")
 RS_IMPORT_PROBE = r'''
 import sys
@@ -159,7 +160,7 @@ class RSInferRunner(Runner):
         super().__init__(cfg, project, root, control)
         self.session = None
         self.cuda_ordinals = []
-        self.bench_script = project / BENCH
+        self.bench_script = BENCH
         self.settings = cfg.rsinfer
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
 
@@ -259,6 +260,14 @@ class RSInferRunner(Runner):
                   anchor.path, env, preflight / "units.log", "doctor")
         if not self.bench_script.is_file():
             raise TuneError(f"RSInfer HTTP bench client not installed: {self.bench_script}")
+        for workload in self.cfg.workloads:
+            if workload.prompts:
+                try:
+                    rows = parse_prompts(workload.prompts)
+                except (OSError, ValueError) as exc:
+                    raise TuneError(f"{workload.id}: invalid prompts_path: {exc}") from exc
+                if len(rows) < workload.requests + workload.warmup:
+                    raise TuneError(f"{workload.id}: prompt corpus is smaller than requests + warmup")
         dry = preflight / "rsinfer-dry-run"
         self._run([*self._serving_argv(anchor.path, dry, self.cfg.flags), "--dry-run"], anchor.path,
                   env, preflight / "rsinfer-plan.log", "doctor")
@@ -287,12 +296,18 @@ class RSInferRunner(Runner):
         expected = {"weights.path": str(self.cfg.model_path), "frontend.model": self.settings.served_model_name,
                     "frontend.tokenizer_path": str(self.settings.tokenizer_path or self.cfg.model_path),
                     "frontend.http_bind": "127.0.0.1", "frontend.http_port": self.cfg.port,
-                    "model.dtype": self.settings.dtype, "sched.domains": self.cfg.gpu_count, **flags}
+                    "model.dtype": self.settings.dtype, "sched.domains": self.cfg.gpu_count,
+                    "batch.max_rows": self.settings.max_rows, "batch.max_context_len": self.settings.max_context,
+                    "holder.mem_fraction": self.settings.mem_fraction, "plan.cuda_graph": self.settings.cuda_graph,
+                    **flags}
         if any(config.get(k) != v for k, v in expected.items()):
             raise TuneError("RSInfer startup config drift (weight, dtype, endpoint, placement or flags)")
         placement = topo.get("placement")
-        if (not isinstance(placement, list) or [p.get("device") for p in placement] != self.cuda_ordinals
-                or [p.get("rank") for p in placement] != list(range(self.cfg.gpu_count))):
+        expected_mesh = {"tp": 1} if self.cfg.gpu_count == 1 else {"dp": self.cfg.gpu_count}
+        if (not isinstance(placement, list) or any(not isinstance(row, dict) for row in placement)
+                or [p.get("device") for p in placement] != self.cuda_ordinals
+                or [p.get("rank") for p in placement] != list(range(self.cfg.gpu_count))
+                or obj(topo.get("mesh"), "RSInfer topology mesh").get("dims") != expected_mesh):
             raise TuneError("RSInfer topology did not place each rank on its reserved GPU")
         return config
 
@@ -333,16 +348,19 @@ class RSInferRunner(Runner):
     def _check_runtime(self, session, log, expected=None):
         state = self._control(session, log, "status")
         current = identity(state.get("identity"))
-        if state.get("busy") is not False or state.get("recovery_required") is not False or state.get("queued") != 0:
+        if (state.get("busy") is not False or state.get("recovery_required") is not False
+                or type(state.get("queued")) is not int or state["queued"] != 0):
             raise TuneError("RSInfer not quiescent or recovery is required")
         procs = state.get("procs", [])
         if not isinstance(procs, list) or any(not isinstance(p, dict) for p in procs):
             raise TuneError("RSInfer status omitted a valid process roster")
-        workers = [p for p in procs if "/worker/" in p.get("proc", "")]
-        if (len(workers) != self.cfg.gpu_count or len(procs) != self.cfg.gpu_count + 2
+        ids = {"host-a/frontend/0", "host-a/sched/0", *(f"host-a/worker/{i}" for i in range(self.cfg.gpu_count))}
+        if (len(procs) != len(ids) or any(not isinstance(p.get("proc"), str) for p in procs)
+                or {p["proc"] for p in procs} != ids
                 or any(p.get("state") != "RUNNING" for p in procs)
-                or any(not self._is_owned_worker(p) for p in workers)):
-            raise TuneError("RSInfer worker placement/PID ownership mismatch or process lost")
+                or any(p.get("identity") != current for p in procs)
+                or any(not self._is_owned_worker(p) for p in procs)):
+            raise TuneError("RSInfer process role/PID ownership mismatch or process lost")
         roster = tuple(sorted((p["proc"], p.get("local_pid")) for p in procs))
         if session.roster is None:
             session.roster = roster
@@ -364,9 +382,10 @@ class RSInferRunner(Runner):
     def _cleanup(self, session, out):
         # Stop only the engine referred to by this private directory. No
         # monitor/cancel checks here: cleanup must run after contamination too.
+        deadline = self.cfg.timeouts["shutdown"]
         try:
-            run(self._deploy(session.source, "stop", "--run", session.run_dir, "--timeout", "12"),
-                cwd=session.source, env=session.env, log=out / "engine-stop.log", timeout=22)
+            run(self._deploy(session.source, "stop", "--run", session.run_dir, "--timeout", str(deadline)),
+                cwd=session.source, env=session.env, log=out / "engine-stop.log", timeout=deadline + 15)
         except (OSError, TuneError) as error:
             raise GPUUnavailable(f"cannot confirm RSInfer cleanup for {session.run_dir}; inspect engine-stop.log") from error
         finally:
@@ -434,17 +453,35 @@ class RSInferRunner(Runner):
                 "max_tokens": self.cfg.parity_tokens, "ignore_eos": True,
             })), "RSInfer parity reply")
             try:
-                choice, used = reply["choices"][0], reply["usage"]
+                choices, used = reply["choices"], reply["usage"]
+                if (not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict)
+                        or not isinstance(used, dict)):
+                    raise TuneError("RSInfer greedy completion is malformed")
+                choice = choices[0]
                 if (reply.get("engine_identities") != [session.identity]
                         or choice["finish_reason"] != "length" or reply["engine_finish_reason"] != "length"
-                        or used["completion_tokens"] != self.cfg.parity_tokens
-                        or not isinstance(choice["text"], str) or used["prompt_tokens"] <= 0):
+                        or type(used["completion_tokens"]) is not int or used["completion_tokens"] != self.cfg.parity_tokens
+                        or not isinstance(choice["text"], str) or type(used["prompt_tokens"]) is not int
+                        or used["prompt_tokens"] <= 0 or used["total_tokens"] != used["prompt_tokens"] + self.cfg.parity_tokens):
                     raise TuneError("RSInfer greedy completion did not match the identity/length contract")
                 rows.append({"text": choice["text"], "usage": used, "finish": choice["finish_reason"]})
             except (KeyError, TypeError, IndexError) as error:
                 raise TuneError("invalid greedy parity reply from RSInfer") from error
         write_json(out / "parity.json", rows)
         return rows
+
+    def smoke(self, anchor, out):
+        # No metrics from this short check are eligible for promotion, and it
+        # does not require LoadGen even if the campaign's main workload uses it.
+        case = self.cfg.workload(self.cfg.policy.primary)
+        if case.mlperf:
+            case = replace(case, prompts=None, mlperf=None, input_len=8, output_len=self.cfg.parity_tokens)
+        case = replace(case, requests=2, concurrency=1, rate="inf")
+        with self.server(anchor, self.cfg.flags, out / "server") as session:
+            self.parity(out / "parity")
+            sample = self.bench(case, out / "serving", warmup=0)
+            return {"engine_identity": session.identity, "revision": anchor.commit,
+                    "completed_requests": sample["completed"], "promotion_evidence": False}
 
     def mlperf_environment(self):
         return {"TUNE_ENGINE": "rsinfer", "TUNE_SERVED_MODEL": self.settings.served_model_name,
@@ -475,12 +512,14 @@ class RSInferRunner(Runner):
                                           "benchmark_source": anchor.commit})
         self._run(argv, anchor.path, {**env, "CUDA_VISIBLE_DEVICES": ""}, out / "bench.log", "bench")
         raw_sample = obj(strict_json(raw.read_bytes()), "RSInfer HTTP benchmark")
-        if raw_sample.get("backend") != "rsinfer" or raw_sample.get("engine_identity") != expected:
+        load_sha = raw_sample.get("workload_sha256")
+        if (raw_sample.get("backend") != "rsinfer" or raw_sample.get("engine_identity") != expected
+                or not isinstance(load_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", load_sha)):
             raise TuneError("benchmark evidence did not bind to the running RSInfer identity")
         sample = serving_sample(raw, w, n, exact_input=False)
         if w.prompts:
             self.check_input(w.prompts)
-        sample.update(engine_identity=expected, backend="rsinfer")
+        sample.update(engine_identity=expected, backend="rsinfer", workload_sha256=load_sha)
         write_json(out / "sample.json", sample)
         return sample
 

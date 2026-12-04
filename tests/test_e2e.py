@@ -17,10 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from sglang_tune.cli import execute, request_stop
-from sglang_tune.common import TuneError
-from sglang_tune.control import Paused
-from sglang_tune.source import git
+from rsinfer_tune.cli import execute, request_stop
+from rsinfer_tune.common import TuneError
+from rsinfer_tune.control import Paused
+from rsinfer_tune.source import git
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -103,8 +103,8 @@ esac
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         env.pop("CUDA_VISIBLE_DEVICES", None)
         with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch("sglang_tune.runner.platform.system", return_value="Linux"), \
-             mock.patch("sglang_tune.cli.os.getuid", return_value=501), \
+             mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
+             mock.patch("rsinfer_tune.cli.os.getuid", return_value=501), \
              contextlib.redirect_stdout(io.StringIO()):
             execute(Namespace(mode="resume" if resume_dir else "run", config=cfg_file, run_dir=resume_dir,
                               allow_model_code=model))

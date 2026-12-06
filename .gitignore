@@ -1,7 +1,22 @@
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
-runs/
-configs/*.local.json
-*.tar.gz
+venv/
+build/
+dist/
+
+# 通用
+.DS_Store
+*.log
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+
+# IDE
+.idea/
+.vscode/
+*.swp

@@ -48,6 +48,15 @@ python3 -m rsinfer_tune doctor "$RUN_CFG" --smoke
 python3 -m rsinfer_tune run "$RUN_CFG"
 ```
 
+如果有多张 L20，可先用 `nvidia-smi -L` 核对，在 smoke 和正式实验中指定同一张卡。例如选 `nvidia-smi` 的 GPU 2（不是进程内的 CUDA ordinal）：
+
+```bash
+python3 -m rsinfer_tune doctor "$RUN_CFG" --smoke --gpu 2
+python3 -m rsinfer_tune run "$RUN_CFG" --gpu 2
+```
+
+也可把 `2` 换成该卡的完整 `GPU-…` UUID。`--gpu` 不修改 `campaign.json`，不需要重新生成数据，也不会绕过 `CUDA_VISIBLE_DEVICES`、GPU 锁或占用检查。确认日志 `[gpu-reserved]` 的 index/UUID，或查看本次运行目录的 `gpus.json`。恢复时不要传 `--gpu`；更换 GPU 要新建 run。
+
 1. 单卡空闲/身份检查 → search 基线；完成探针后从 text-generation 和 summarization 窗口 profile，并生成系统和算子方向。
 2. 比较同机同负载的当前 A / 候选 B。通过独立短 A–B–A 后才保留；完整请求数、Identity、输入/输出 token、greedy parity、收益和尾延迟护栏缺一不可。短 ABA 只减少请求数，不改变受控并发/速率/ISL/OSL。若 GPU 被占用，按现有 guard 作废该组重测。
 3. 每轮将搜索场景的实测变化写进候选记录，重新 profile，并重新排序尚未尝试的预批准配置。发现 TTFT 或 TPOT 回退时，分别优先调查 prefill/排队 或 decode/调度；失败候选在最受影响的搜索场景补 A/B trace。它们只是定位线索，不是已证实根因。模型开启时，下一轮可获得这些指标和 trace 摘要。
@@ -64,6 +73,7 @@ python3 -m rsinfer_tune run "$RUN_CFG"
 "llm": {
   "provider": "openai_compatible",
   "base_url": "https://your-model-gateway.example/v1",
+  "allow_insecure_http": false,
   "model": "your-model-id",
   "key_env": "TUNE_LLM_API_KEY",
   "required": true,
@@ -72,7 +82,11 @@ python3 -m rsinfer_tune run "$RUN_CFG"
 }
 ```
 
-若用 Claude 模型，改用 `provider: "anthropic"`，设置 Messages API 网关（含 `/v1`）和 `ANTHROPIC_API_KEY` 或自己的变量名。API key 只通过目标 worker 环境注入，不写配置。首先验证模型端点：
+若用 Claude 模型，改用 `provider: "anthropic"`，设置 Messages API 网关和 `ANTHROPIC_API_KEY` 或自己的变量名。`base_url` 填 API 前缀（通常以 `/v1` 结尾）；控制器会追加 `/chat/completions` 或 `/messages`。API Key 通过目标 worker 环境注入，不写配置。
+
+如果网关只提供内网 HTTP，在现有 `llm` 对象里设置 `"base_url": "http://10.20.30.40:8080/v1"`（换成实际 API 前缀）和 `"allow_insecure_http": true`。若已生成 `campaign.json`，直接修改该文件即可，不需要重做数据集。该开关默认关闭；URL 仍不得包含内嵌凭据、查询参数或片段。API Key 和请求内容会以明文传输，仅在可信网络使用。
+
+配置好后先验证模型端点：
 
 ```bash
 python3 -m rsinfer_tune model-check "$RUN_CFG"

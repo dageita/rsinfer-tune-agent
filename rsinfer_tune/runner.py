@@ -175,38 +175,53 @@ class Runner:
         inv = [dict(zip(GPU_FIELDS.split(","), [x.strip() for x in row]))
                for row in csv.reader(io.StringIO(log.read_text(encoding="utf-8"))) if len(row) == 7]
         self.inventory = sorted(inv, key=lambda d: d["pci.bus_id"].lower())
-        by_key = {d[k]: d for d in inv for k in ("index", "uuid")}
+        by_key = {d[k].lower(): d for d in inv for k in ("index", "uuid")}
         allowed = {d["uuid"] for d in inv}
         inherited_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
         if inherited_mask is not None:
             # CUDA ordinals are not necessarily nvidia-smi indices. Only map them when
             # the scheduler explicitly used PCI bus order; full UUIDs are unambiguous.
-            devs = sorted(inv, key=lambda d: d["pci.bus_id"].lower())
             mask = []
             for token in inherited_mask.split(","):
                 token = token.strip()
                 if token.isdecimal() and os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID":
                     index = int(token)
-                    if index < len(devs):
-                        mask.append(devs[index]["uuid"])
+                    if index < len(self.inventory):
+                        mask.append(self.inventory[index]["uuid"])
                         continue
-                elif token.startswith("GPU-") and token in by_key:
-                    mask.append(token)
+                elif token.startswith("GPU-") and token.lower() in by_key:
+                    mask.append(by_key[token.lower()]["uuid"])
                     continue
                 raise TuneError("ambiguous CUDA_VISIBLE_DEVICES; use the allocation's full GPU UUIDs "
                                 "or an explicit PCI_BUS_ID ordinal mask")
             allowed = set(mask)
+
         def eligible(dev):
-            return (dev and dev["uuid"] in allowed
+            return (dev["uuid"] in allowed
                     and re.search(rf"(?:^|\s){self.cfg.gpu_product}(?:\s|$|-)", dev["name"])
                     and re.fullmatch(r"GPU-[0-9A-Fa-f-]+", dev["uuid"])
                     and dev["compute_cap"] == ARCH[self.cfg.gpu_product])
 
         requested = pinned or self.cfg.gpus
-        pool = [by_key.get(s) for s in requested] if requested else [
-            d for d in sorted(inv, key=lambda row: row["pci.bus_id"]) if eligible(d)]
-        if len(pool) < self.cfg.gpu_count or any(not eligible(d) for d in pool):
-            raise TuneError(f"not enough verified, visible {self.cfg.gpu_product} devices (need {self.cfg.gpu_count})")
+        if requested:
+            if len(requested) != self.cfg.gpu_count:
+                raise TuneError(f"expected {self.cfg.gpu_count} GPU selectors, got {len(requested)}")
+            pool = []
+            for selector in requested:
+                dev = by_key.get(selector.lower()) if isinstance(selector, str) else None
+                if dev is None:
+                    raise TuneError(f"GPU {selector!r} not found in nvidia-smi inventory; check nvidia-smi -L")
+                if dev["uuid"] not in allowed:
+                    raise TuneError(f"GPU {selector!r} ({dev['uuid']}) is outside CUDA_VISIBLE_DEVICES; "
+                                    "choose a GPU from the job allocation")
+                if not eligible(dev):
+                    raise TuneError(f"GPU {selector!r} is {dev['name']} (compute {dev['compute_cap']}), "
+                                    f"expected {self.cfg.gpu_product} (compute {ARCH[self.cfg.gpu_product]})")
+                pool.append(dev)
+        else:
+            pool = [dev for dev in self.inventory if eligible(dev)]
+            if len(pool) < self.cfg.gpu_count:
+                raise TuneError(f"not enough verified, visible {self.cfg.gpu_product} devices (need {self.cfg.gpu_count})")
         if len({d["uuid"] for d in pool}) != len(pool):
             raise TuneError("two selectors resolved to the same physical GPU")
         if not requested:
@@ -242,7 +257,9 @@ class Runner:
                     self.env.update(CUDA_VISIBLE_DEVICES=",".join(uuids),
                                     PATH=str(self.cfg.python.parent) + os.pathsep + self.env.get("PATH", os.defpath))
                     write_json(self.root / "gpus.json", selected)
-                    self.control.event("gpu-reserved", gpu_uuids=uuids, state="running")
+                    label = ", ".join(f"{d['index']} ({d['uuid']})" for d in selected)
+                    self.control.event("gpu-reserved", gpu_uuids=uuids, state="running",
+                                       message=f"nvidia-smi index and UUID: {label}")
                     self.monitor = stack.enter_context(Monitor(self.cfg.gpu_watch,
                         lambda: snapshot(self.smi, self.env, uuids, self.cfg.gpu_watch.query_timeout_s),
                         self.root / "gpu_status.json", self.control))

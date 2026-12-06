@@ -135,6 +135,15 @@ def _distinct(values, label):
         raise TuneError(f"duplicate {label}")
 
 
+def gpu_selectors(value, label="gpus"):
+    selectors = tuple(str(x) if type(x) is int else x for x in seq(value, label, maximum=16))
+    for selector in selectors:
+        if not isinstance(selector, str) or not re.fullmatch(r"[0-9]+|GPU-[0-9a-fA-F-]+", selector):
+            raise TuneError(f"{label}: expected an nvidia-smi GPU index or full UUID, got {selector!r}")
+    _distinct(selectors, "GPU selectors")
+    return selectors
+
+
 @dataclass(frozen=True)
 class MLPerf:
     argv: tuple
@@ -477,11 +486,16 @@ class Config:
     @classmethod
     def load(cls, path: Path, *, base_dir=None, pinned_commit=None, project=None, default_engine=None):
         path = path.resolve()
-        raw = strict_json(path.read_text(encoding="utf-8"))
+        return cls.parse(strict_json(path.read_text(encoding="utf-8")),
+                         base_dir=path.parent if base_dir is None else base_dir,
+                         pinned_commit=pinned_commit, project=project, default_engine=default_engine)
+
+    @classmethod
+    def parse(cls, raw, *, base_dir, pinned_commit=None, project=None, default_engine=None):
         obj(raw, "config", cls.__dataclass_fields__.keys() - {"config_dir"},
             ("python", "model_path", "gpu_product",
              "workloads", "parity_prompts"))
-        base = Path(base_dir) if base_dir is not None else path.parent
+        base = Path(base_dir)
         engine = raw.get("engine", default_engine or "sglang")
         if engine not in ("rsinfer", "sglang"):
             raise TuneError("engine must be rsinfer or sglang")
@@ -505,12 +519,7 @@ class Config:
         product = raw["gpu_product"]
         if product not in ("L20", "H20"):
             raise TuneError("gpu_product must be L20 or H20")
-        gpus = tuple(str(x) if type(x) is int else x
-                     for x in seq(raw.get("gpus", []), "gpus", maximum=16))
-        for gpu in gpus:
-            if not isinstance(gpu, str) or not re.fullmatch(r"\d+|GPU-[0-9a-fA-F-]+", gpu):
-                raise TuneError(f"expected a GPU index or full UUID, got {gpu!r}")
-        _distinct(gpus, "GPU selectors")
+        gpus = gpu_selectors(raw.get("gpus", []))
         gpu_count = _int(raw.get("gpu_count", len(gpus)), "gpu_count", 1, 16)
         if gpus and len(gpus) != gpu_count:
             raise TuneError("gpu_count must equal the number of explicit gpus")

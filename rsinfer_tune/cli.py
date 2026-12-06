@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import knowledge, vendor
 from .common import TuneError, strict_json, write_json
-from .config import Config
+from .config import Config, gpu_selectors
 from .control import Control, Paused, lease
 from .gpu import GPUUnavailable
 from .planner import Planner
@@ -65,6 +66,7 @@ def community_refresh(cfg, root):
 
 def execute(args):
     resumed = args.mode == "resume"
+    default_engine = getattr(args, "default_engine", None)
     if resumed:
         root = args.run_dir.resolve()
         meta = strict_json((root / "run_meta.json").read_bytes())
@@ -76,15 +78,24 @@ def execute(args):
         if meta.get("engine_sha256") != engine_fingerprint():
             raise TuneError("resume requires the same framework code used to create this run")
         project = vendor.project_root(Path(meta["config_directory"]))
-        cfg = Config.load(origin, base_dir=meta["config_directory"], pinned_commit=meta["source_commit"],
-                          project=project, default_engine=getattr(args, "default_engine", None))
+        cfg = Config.parse(strict_json(raw), base_dir=meta["config_directory"], pinned_commit=meta["source_commit"],
+                           project=project, default_engine=default_engine)
     else:
         origin = args.config.resolve()
         raw = origin.read_bytes()
         project = vendor.project_root(origin.parent)
-        cfg = Config.load(origin, project=project, default_engine=getattr(args, "default_engine", None))
-        if getattr(args, "default_engine", None) and cfg.engine != args.default_engine:
-            raise TuneError(f"use a configuration explicitly setting engine={args.default_engine}")
+        config = strict_json(raw)
+        cfg = Config.parse(config, base_dir=origin.parent, project=project, default_engine=default_engine)
+        if default_engine and cfg.engine != default_engine:
+            raise TuneError(f"use a configuration explicitly setting engine={default_engine}")
+        if gpu_args := getattr(args, "gpu_selectors", None):
+            gpus = gpu_selectors([s.strip() for arg in gpu_args for s in arg.split(",")], "--gpu/--gpus")
+            if len(gpus) != cfg.gpu_count:
+                raise TuneError(f"--gpu/--gpus needs exactly gpu_count={cfg.gpu_count} selectors (got {len(gpus)})")
+            cfg = replace(cfg, gpus=gpus)
+            # The effective selection must survive a pause before gpus.json is written.
+            effective = {**config, "gpus": list(gpus), "gpu_count": cfg.gpu_count}
+            raw = (json.dumps(effective, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         root = Path(tempfile.mkdtemp(prefix=f"{args.mode}-{cfg.gpu_product}-{stamp}-", dir=cfg.output_dir))
@@ -93,8 +104,8 @@ def execute(args):
             "config_directory": str(origin.parent), "config_sha256": hashlib.sha256(raw).hexdigest(),
             "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product,
             "engine": cfg.engine, "source_commit": cfg.source_commit})
-    if getattr(args, "default_engine", None) and cfg.engine != args.default_engine:
-        raise TuneError(f"use a configuration explicitly setting engine={args.default_engine}")
+    if default_engine and cfg.engine != default_engine:
+        raise TuneError(f"use a configuration explicitly setting engine={default_engine}")
     print(f"Run artifacts: {root}", flush=True)
     with lease(root / ".run.lock"):
         checkpoint = root / "checkpoint.json"
@@ -227,6 +238,11 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
         command.add_argument("run_dir" if mode == "resume" else "config", type=Path)
         command.add_argument("--allow-model-code", action="store_true",
                              help="allow model-authored patches only on a disposable dedicated worker")
+        if mode in ("doctor", "run"):
+            command.add_argument("--gpu", "--gpus", dest="gpu_selectors", action="append",
+                                 metavar="INDEX_OR_UUID[,..]",
+                                 help="override configured gpus with nvidia-smi indices or full GPU UUIDs; "
+                                      "comma-separated or repeatable, count must match gpu_count")
         if mode == "doctor":
             command.add_argument("--smoke", action="store_true",
                                  help="also cold-start RSInfer and verify the serving/Identity protocol")

@@ -40,7 +40,7 @@ python3 -m rsinfer_tune upstream status
   ```
   把这个环境的绝对 `bin/python` 写到配置 `python`。准备与该 CUDA/PyTorch 组合相容的驱动、工具链、ninja、`nvidia-smi` 和支持交互会话的 `nsys`；手动检查 L20/H20 backend fallback 与显存。仅接入 MLPerf 时，再将固定版本 LoadGen 装入同一 Python 环境。控制器不会自动下载模型、更新 pin 或安装 GPU 依赖。
 - **部署范围**：一台 Linux 机器，同型号单卡或每卡一个 data-parallel worker；不是 SGLang TP，也不自动切分权重。禁止跨节点、MIG、MPS 和接管线上实例。控制面和 HTTP 都绑定回环地址；同机其他用户仍可能连接，须在私有实验节点/容器运行。
-- `gpu_product` 和 `gpu_count` 负责选择，有 `gpus` 时可指定 UUID 或 `nvidia-smi` index。运行和 resume 锁定 UUID。RSInfer NodeAgent 会按拓扑重写可见设备，因此 `doctor` 还会用 CUDA driver 在**不创建计算上下文**的情况下核验 PCI ordinal→UUID；映射不一致不启动。
+- `gpu_product` 和 `gpu_count` 负责选择；可在配置中写 `gpus`，也可给 `doctor` / `run` 传 `--gpu 2`（`nvidia-smi` index）或 `--gpu GPU-…`（完整 UUID，推荐）。多卡可用 `--gpus 2,5`，数量须等于 `gpu_count`。命令行只覆盖 `gpus`，不改源配置或调度器的可见设备范围；指定卡忙时等待，不会换卡。实际 UUID 记录在运行目录的 `gpus.json`，`resume` 沿用原卡。RSInfer NodeAgent 会按拓扑重写可见设备，因此 `doctor` 还会用 CUDA driver 在**不创建计算上下文**的情况下核验 PCI ordinal→UUID；映射不一致不启动。
 
 ### 启动和恢复
 
@@ -77,6 +77,8 @@ python3 -m rsinfer_tune resume /path/to/run-dir
 每个 RSInfer task 指定 `unit`、`kernel_regex`、`files`、`shapes` 和可信 evaluator。只修改声明的 `engine/kernels/**` tracked 文件；Worker Logic Unit 归属由该 pin 的 `unit.toml` 验证。不能改 framework、frontend、harness、model 权重或验收阈值。附带实际 `kernels.triton` 的 **attn.kv_indices@1** 方向，含 ragged/stride/边界 oracle、微基准、NCU、256 tile 假设与实际符号命中。它是可评估候选而非已知提速，可能不命中或被否决。
 
 可继续配置 `llm.provider=openai_compatible` / `anthropic`，直连模型 API，不调用 Claude Code。排序和受限修改只在可用证据之上工作；`--allow-model-code` 和配置 `allow_patches: true` 同时开启才执行生成补丁。执行不受信任代码仍需无凭据、非 root、权限及网络隔离的临时 GPU worker。已有 AKA 输出可在人工审查后转换为 `manual_actions` 并走相同正确性、dispatch、Identity 和 ABA 门禁；不默认调用远程研究代理。
+
+模型 API 默认要求 HTTPS（回环地址可用 HTTP）。若受信任的网关只提供 HTTP，在同一个 `llm` 对象里填实际的 `http://…` API 前缀并显式设置 `"allow_insecure_http": true`。这不会加密 API Key 或模型请求；不要在公网开启，仍须用环境变量注入 Key。
 
 ## 4. 更新上游而不污染实验
 

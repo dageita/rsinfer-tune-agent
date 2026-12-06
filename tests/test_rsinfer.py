@@ -10,16 +10,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from rsinfer_tune.cli import execute
-from rsinfer_tune.common import TuneError
+from rsinfer_tune.cli import main
+from rsinfer_tune.common import TuneError, write_json
 from rsinfer_tune.config import Config
 from rsinfer_tune.evaluators.rsinfer_http import streamed_completion, workload_digest
+from rsinfer_tune.gpu import GPUUnavailable
 from rsinfer_tune.measure import _counts
 from rsinfer_tune.rsinfer_backend import RSInferRunner, live_skip
+from rsinfer_tune.runner import Runner
 from rsinfer_tune.source import git
 from rsinfer_tune import vendor
 
@@ -111,6 +112,87 @@ class RSInferContracts(unittest.TestCase):
             self.assertEqual(vendor.pinned(project), new)
 
 
+class GPUSelection(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rsinfer-gpu-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.config = self.root / "campaign.json"
+        data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
+        data.update(source_commit="a" * 40, output_dir="runs", gpus=[0], tasks=[])
+        write_json(self.config, data)
+
+    def test_invalid_gpu_options_fail_before_starting_a_run(self):
+        for options, message in (
+            (["--gpus", "1,2"], "needs exactly gpu_count=1"),
+            (["--gpu", "2", "--gpu", "2"], "duplicate GPU selectors"),
+            (["--gpu", ""], "expected an nvidia-smi GPU index or full UUID"),
+        ):
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["doctor", str(self.config), *options]), 1)
+                self.assertIn(message, err.getvalue())
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_multiple_cli_selectors_preserve_order(self):
+        data = json.loads(self.config.read_text())
+        data.update(gpu_count=3, gpus=[0, 1, 2])
+        write_json(self.config, data)
+        options = ["--gpus", "4, 2", "--gpu", "GPU-21ab"]
+        with mock.patch.object(RSInferRunner, "gpu_reservation", autospec=True,
+                               side_effect=GPUUnavailable("fixture: skip GPU work")) as reserve, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["doctor", str(self.config), *options]), 1)
+        runner, _ = reserve.call_args.args
+        self.assertEqual(runner.cfg.gpus, ("4", "2", "GPU-21ab"))
+        self.assertEqual(runner.cfg.gpu_count, 3)
+
+    def test_selection_never_falls_back_outside_the_request_or_allocation(self):
+        def inventory(_runner, _argv, _cwd, _env, path, _timeout):
+            path.write_text("0, GPU-21ab, NVIDIA L20, 00000000:19:00.0, 46000, 999, 8.9\n"
+                            "3, GPU-22ab, NVIDIA L20, 00000000:01:00.0, 46000, 999, 8.9\n"
+                            "5, GPU-23ab, NVIDIA H20, 00000000:02:00.0, 97000, 999, 9.0\n")
+
+        (self.root / "config.json").write_text("{}")
+        data = json.loads(self.config.read_text())
+        data.update(model_path=str(self.root), python=sys.executable, profile={"enabled": False})
+        with mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
+                mock.patch("rsinfer_tune.runner.shutil.which", return_value="fixture"), \
+                mock.patch.object(Runner, "_run", autospec=True, side_effect=inventory), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            for selectors, mask, message in (
+                (["99"], "GPU-21ab", "not found in nvidia-smi inventory"),
+                (["3"], "GPU-21AB", "outside CUDA_VISIBLE_DEVICES"),
+                (["5"], "GPU-23ab", "expected L20"),
+                (["0", "GPU-21AB"], "GPU-21ab", "same physical GPU"),
+            ):
+                with self.subTest(selectors=selectors), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": mask}):
+                    cfg = Config.parse({**data, "gpus": selectors, "gpu_count": len(selectors)}, base_dir=self.root)
+                    with self.assertRaisesRegex(TuneError, message), Runner(cfg, ROOT, self.root).gpu_reservation():
+                        self.fail("unavailable GPU selection was admitted")
+        self.assertFalse((self.root / "gpus.json").exists())
+
+    def test_resume_recovers_cli_selection_before_reservation_then_pins_uuid(self):
+        original = self.config.read_bytes()
+        attempts = []
+
+        def unavailable(runner, pinned):
+            attempts.append((runner.cfg.gpus, pinned))
+            raise GPUUnavailable("fixture: cannot acquire GPU lease")
+
+        with mock.patch.object(RSInferRunner, "gpu_reservation", autospec=True, side_effect=unavailable), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["run", str(self.config), "--gpu", "7"]), 1)
+            run, = (self.root / "runs").glob("run-*")
+            self.assertFalse((run / "gpus.json").exists())
+            self.assertEqual(main(["resume", str(run)]), 1)
+            write_json(run / "gpus.json", [{"uuid": "GPU-21ab"}])
+            self.assertEqual(main(["resume", str(run)]), 1)
+
+        self.assertEqual(attempts, [(("7",), ()), (("7",), ()), (("7",), ("GPU-21ab",))])
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(json.loads((run / "input_config.json").read_text())["gpus"], ["7"])
+
+
 class RSInferCampaign(unittest.TestCase):
     def test_cold_aba_and_native_control_probe(self):
         tmp = tempfile.TemporaryDirectory(prefix="rsinfer-e2e-")
@@ -131,8 +213,10 @@ class RSInferCampaign(unittest.TestCase):
         old_smi = tool_bin / "nvidia-smi"
         old_smi.write_text('''#!/bin/sh
 case "$1" in
---query-gpu=*) echo '7, GPU-21ab, NVIDIA L20, 00000000:19:00.0, 46000, 999, 8.9' ;;
--q) echo '<nvidia_smi_log><gpu><uuid>GPU-21ab</uuid><processes/></gpu></nvidia_smi_log>' ;;
+--query-gpu=*)
+  echo '3, GPU-21ab, NVIDIA L20, 00000000:19:00.0, 46000, 999, 8.9'
+  echo '7, GPU-22ab, NVIDIA L20, 00000000:01:00.0, 46000, 999, 8.9' ;;
+-q) printf '<nvidia_smi_log><gpu><uuid>%s</uuid><processes/></gpu></nvidia_smi_log>\\n' "$4" ;;
 *) exit 1 ;;
 esac
 ''')
@@ -166,16 +250,22 @@ esac
         env.pop("CUDA_VISIBLE_DEVICES", None)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
                 mock.patch.object(RSInferRunner, "import_probe", 'print("{\\"stub\\":true}")'), \
-                mock.patch.object(RSInferRunner, "cuda_ordinal_probe", 'import os; assert os.environ["CUDA_VISIBLE_DEVICES"]=="0"'), \
+                mock.patch.object(RSInferRunner, "cuda_ordinal_probe",
+                                  'import os, sys; assert os.environ["CUDA_VISIBLE_DEVICES"] == "1" and sys.argv[1] == "GPU-21ab"'), \
                 mock.patch.object(RSInferRunner, "_is_owned_worker", return_value=True), \
                 mock.patch("rsinfer_tune.rsinfer_backend.UNIT_PROBE", 'print("fixture no tasks")'), \
-                contextlib.redirect_stdout(io.StringIO()):
-            execute(Namespace(mode="doctor", config=config, allow_model_code=False, smoke=True))
-            execute(Namespace(mode="run", config=config, allow_model_code=False))
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(main(["doctor", str(config), "--smoke", "--gpu", "3"]), 0, log.getvalue())
+            self.assertEqual(main(["run", str(config), "--gpus", "GPU-21AB"]), 0, log.getvalue())
         doctor, = (root / "runs").glob("doctor-*")
         self.assertEqual(json.loads((doctor / "smoke.json").read_text())["completed_requests"], 2)
         self.assertFalse((doctor / "candidate_pool").exists())
         directory, = (root / "runs").glob("run-*")
+        for out, selection in ((doctor, "3"), (directory, "GPU-21AB")):
+            self.assertEqual(json.loads((out / "input_config.json").read_text())["gpus"], [selection])
+            selected, = json.loads((out / "gpus.json").read_text())
+            self.assertEqual((selected["index"], selected["uuid"]), ("3", "GPU-21ab"))
+        self.assertEqual(json.loads(config.read_text())["gpus"], [7])
         report = json.loads((directory/"report.json").read_text())
         self.assertEqual(report["status"], "improved", report)
         self.assertEqual(report["engine"], "rsinfer")

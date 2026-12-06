@@ -10,7 +10,7 @@ from .control import now
 from .gpu import GPUUnavailable
 from .knowledge import learn, retrieve
 from .measure import compare_kernel, compare_serving
-from .planner import METHODS, Planner, compact_profiles, config_rank, diagnose
+from .planner import METHODS, Planner, compact_profiles, config_rank, diagnose, scenario_feedback
 from .profile import compare_traces, marker_present, operator_weights, proves_engagement, shortlist
 from .runner import ARCH
 from .source import git, validate_action
@@ -30,7 +30,7 @@ def marker_pattern(marker):
 
 
 class Campaign:
-    VERSION = 4
+    VERSION = 5
 
     def __init__(self, cfg, sources, runner, root, signature, planner=None):
         self.cfg, self.sources, self.runner, self.root = cfg, sources, runner, root
@@ -120,7 +120,8 @@ class Campaign:
             for i in range(blocks):
                 row = []
                 for leg, variant in variants:
-                    samples, probe = self.runner.serving_leg(variant, out / f"block-{i+1:02d}" / leg, short=short)
+                    samples, probe = self.runner.serving_leg(variant, out / f"block-{i+1:02d}" / leg,
+                                                             short=short, final=final)
                     if probe != self.state["probes"]:
                         raise TuneError(f"greedy output token parity mismatch: {variant.name} block {i+1} {leg}")
                     row.append(samples)
@@ -171,6 +172,29 @@ class Campaign:
     def cutoff(self):
         return self.trials >= self.cfg.policy.max_trials or self.state["stale"] >= self.cfg.policy.patience
 
+    def rank_options(self, options):
+        s = self.state
+        recent = [{k: row[k] for k in ("trial", "status", "action", "benchmark_feedback", "repair_context") if k in row}
+                  for row in s["records"][-3:]]
+        feedback = recent[-1].get("benchmark_feedback", []) if recent and recent[-1]["status"] == "rejected" else []
+        order = config_rank(options, self.profiles, self.cfg, feedback)
+        hints = s["knowledge"]["seed"]["prior_flags"]
+        if not self.profiles and not feedback:
+            order.sort(key=lambda k: min((hints.index(f) for f in options[k] if f in hints), default=99))
+        history = {sw["id"] for r in s["knowledge"]["measured"] if r["base_commit"] == self.original.rev.commit
+                   for sw in r["verified_sweeps"] if isinstance(sw, dict) and options.get(sw["id"]) == sw["flags"]}
+        order.sort(key=lambda k: k not in history)
+        ranker = "deterministic"
+        if self.planner.available:
+            try:
+                order = self.planner.rank(order, {"options": options, "current_flags": self.current.flags,
+                    "gpu": self.cfg.gpu_product, "engine": self.cfg.engine, "profiles": compact_profiles(self.profiles),
+                    "objective": self.cfg.policy.objective, "knowledge": s["knowledge"], "recent": recent})
+                ranker = "external_model"
+            except (TuneError, OSError) as exc:
+                self.event("planner-fallback", message=str(exc)[:1200])
+        return order, ranker
+
     def config_trial(self):
         s = self.state
         limit = self.cfg.policy.config_trials
@@ -178,35 +202,31 @@ class Campaign:
             return s["pending"]
         if self.cutoff() or self.trials >= limit or not self.cfg.sweeps:
             return None
+        effective = self.runner.effective_flags
+        if self.cfg.policy.adaptive_config:
+            tried = {row["action"]["id"] for row in s["records"] if row["kind"] == "config"}
+            options = {k: flags for k, flags in self.cfg.sweeps.items() if k not in tried and
+                       effective({**self.current.flags, **flags}) != effective(self.current.flags)}
+            if not options:
+                return None
+            order, ranker = self.rank_options(options)
+            write_json(self.root / "config_rounds" / f"round-{self.trials + 1:03d}.json",
+                       {"order": order, "ranker": ranker,
+                        "previous_trial": s["records"][-1]["trial"] if s["records"] else None})
+            ident = order[0]
+            return self.new_trial("config", {"id": ident, "flags": options[ident], "ranker": ranker})
         if s["order"] is None:
-            order = config_rank(self.cfg.sweeps, self.profiles, self.cfg)
-            hints = s["knowledge"]["seed"]["prior_flags"]
-            # Keep trace-based order dominant; hardware priors break all ties
-            # when no trace was available. Exact-scope verified knobs go first.
-            if not self.profiles:
-                order.sort(key=lambda k: min((hints.index(f) for f in self.cfg.sweeps[k] if f in hints), default=99))
-            history = {sw["id"] for r in s["knowledge"]["measured"] if r["base_commit"] == self.original.rev.commit
-                       for sw in r["verified_sweeps"] if isinstance(sw, dict)
-                       and self.cfg.sweeps.get(sw["id"]) == sw["flags"]}
-            order.sort(key=lambda k: k not in history)
-            if self.planner.available:
-                try:
-                    order = self.planner.rank(order, {"options": self.cfg.sweeps, "current_flags": self.current.flags,
-                        "gpu": self.cfg.gpu_product, "engine": self.cfg.engine, "profiles": compact_profiles(self.profiles),
-                        "objective": self.cfg.policy.objective, "knowledge": s["knowledge"]})
-                except (TuneError, OSError) as exc:
-                    self.event("planner-fallback", message=str(exc)[:1200])
-            s["order"] = order
+            order, ranker = self.rank_options(self.cfg.sweeps)
+            s.update(order=order, config_ranker=ranker)
             write_json(self.root / "config_order.json", order)
             self.save()
-        effective = self.runner.effective_flags
         while s["cursor"] < len(s["order"]):
             i = s["cursor"]
             ident = s["order"][i]
             flags = self.cfg.sweeps[ident]
             s["cursor"] += 1
             if effective({**self.current.flags, **flags}) != effective(self.current.flags):
-                return self.new_trial("config", {"id": ident, "flags": flags})
+                return self.new_trial("config", {"id": ident, "flags": flags, "ranker": s["config_ranker"]})
             self.save()
         return None
 
@@ -225,7 +245,8 @@ class Campaign:
                 continue
             if index < len(task.manual_actions) or (self.cfg.llm.allow_patches and self.planner.available):
                 s["attempted"][task.id] = index + 1
-                return self.new_trial("kernel", {"route": route, "attempt": index + 1})
+                origin = "manual" if index < len(task.manual_actions) else "external_model"
+                return self.new_trial("kernel", {"route": route, "attempt": index + 1, "proposal_origin": origin})
         self.event("kernel-stop", message="no eligible trace route or candidate budget" if not ranked else
                    "hot routes remain, but no more configured proposals for them")
         return None
@@ -237,7 +258,7 @@ class Campaign:
             self.runner.check_input(path)
             action = strict_json(path.read_bytes())
         else:
-            recent = [row for row in self.state["records"][-8:] if row["kind"] == "kernel" or row.get("diagnosis")]
+            recent = self.state["records"][-5:]
             arch = "sm_" + ARCH[self.cfg.gpu_product].replace(".", "")
             counters = []
             if task.ncu_command:
@@ -257,7 +278,8 @@ class Campaign:
                 "methods": METHODS["common"] + METHODS[arch], "knowledge": self.state["knowledge"],
                 "source": self.sources.snippets(self.current.rev, task),
                 "recent": [{k: row[k] for k in ("trial", "status", "failure_stage", "gain_pct",
-                         "violations", "hypothesis", "kernel_gain_pct", "repair_context") if k in row} for row in recent],
+                         "violations", "hypothesis", "kernel_gain_pct", "repair_context", "benchmark_feedback")
+                            if k in row} for row in recent],
             })
         action = validate_action(action, task)
         if action["kind"] == "patch":
@@ -294,10 +316,11 @@ class Campaign:
         _, folder = self.runner.guarded(f"{candidate.name}-engagement", out / "engagement", measure)
         return str(folder.relative_to(self.root))
 
-    def diagnose(self, candidate, pending, out):
+    def diagnose(self, candidate, pending, out, feedback):
         if not self.cfg.profile.enabled or not self.cfg.profile.diagnose_rejections:
             return None
-        target = pending["action"].get("route", {}).get("case", self.cfg.policy.primary)
+        target = next((row["case"] for row in feedback if row["gate_violation"]),
+                      pending["action"].get("route", {}).get("case", self.cfg.policy.primary))
         w = self.cfg.workload(target)
         patterns = {t.id: t.kernel_regex for t in self.cfg.tasks}
         def capture(folder):
@@ -313,6 +336,7 @@ class Campaign:
             self.event("diagnosis-unavailable", message=str(error)[:1200])
             return None
         result["artifact"] = str(folder.relative_to(self.root))
+        result["case"] = target
         write_json(folder / "critical_path.json", result)
         return result
 
@@ -374,10 +398,13 @@ class Campaign:
                 result = self.substep(p, "aba", lambda: self.validation(
                     self.current, candidate, out / "serving", "ABA", self.cfg.policy.blocks, short=True))
                 info["aba"] = result["artifact"]
+            info["benchmark_feedback"] = scenario_feedback(result, self.cfg)
             if not result["passed"]:
-                diagnosis = self.substep(p, "diagnosis", lambda: self.diagnose(candidate, p, out))
+                diagnosis = self.substep(p, "diagnosis", lambda: self.diagnose(candidate, p, out,
+                                                                               info["benchmark_feedback"]))
                 if diagnosis:
                     info["diagnosis"] = diagnosis["artifact"]
+                    info["diagnosis_case"] = diagnosis["case"]
                     info["repair_context"] = [{"device": k, "active_ns_per_query": v["gpu_active_ns_per_completed"],
                                               "gap_ns": v["max_idle_gap_ns"], "hypotheses": v["hypotheses"],
                                               "next_api": [g.get("next_cuda_api", {}).get("name") for g in
@@ -549,6 +576,8 @@ class Campaign:
         summary["gpu_product"] = self.cfg.gpu_product
         summary["engine"] = self.cfg.engine
         summary["baseline_artifact"] = self.state["baseline_artifact"]
+        summary["search_workloads"] = [w.id for w in self.cfg.workloads]
+        summary["holdout_workloads"] = [w.id for w in self.cfg.final_workloads]
         summary["protocol"] = "AB → independent ABA → final full ABA"
         write_json(self.root / "report.json", summary)
         try:

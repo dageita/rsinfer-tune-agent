@@ -18,6 +18,7 @@ from subprocess import TimeoutExpired
 from .common import TuneError, canonical, http, obj, process, run, strict_json, tail, write_json
 from .control import Control, fresh, now
 from .gpu import ARCH, Contaminated, GPUUnavailable, Monitor, snapshot
+from .config import cases
 from .measure import kernel_sample, serving_sample
 from .mlperf import read_mlperf
 from .profile import ncu_focus, read_trace
@@ -313,7 +314,7 @@ class Runner:
         cmds = [
             ("server", [self.cfg.python, "-m", "sglang.launch_server", "--help"]),
         ]
-        serving = [w for w in self.cfg.workloads if not w.mlperf]
+        serving = [w for w in cases(self.cfg, final=True) if not w.mlperf]
         if serving:
             cmds.append(("bench", [self.cfg.python, "-m", self.cfg.bench_module, "--help"]))
         if self.cfg.profile.enabled:
@@ -352,7 +353,7 @@ class Runner:
     def doctor(self, anchor, preflight):
         env = self.prepare(anchor)
         engine_info = self.doctor_engine(anchor, env, preflight)
-        serving = [w for w in self.cfg.workloads if not w.mlperf]
+        serving = [w for w in cases(self.cfg, final=True) if not w.mlperf]
         self.specs = {}
         fingerprint_files = set()
         for arg in self.expand(self.cfg.build, anchor, preflight):
@@ -382,7 +383,9 @@ class Runner:
                 frozen.write_bytes(raw)
                 self.specs[task.id] = {"data": specs, "path": str(frozen),
                                        "sha256": hashlib.sha256(raw).hexdigest()}
-        for workload in self.cfg.workloads:
+        if self.cfg.benchmark_manifest:
+            fingerprint_files.add(self.cfg.benchmark_manifest)
+        for workload in cases(self.cfg, final=True):
             if workload.dataset and not workload.dataset.is_file():
                 raise TuneError(f"local ShareGPT dataset not found: {workload.dataset}")
             if workload.prompts:
@@ -585,10 +588,10 @@ class Runner:
         write_json(out / "sample.json", sample)
         return sample
 
-    def serving_leg(self, candidate, out, *, short=False):
+    def serving_leg(self, candidate, out, *, short=False, final=False):
         samples = {}
         # Start a clean server per case to avoid cross-case KV-cache bias.
-        for w in self.cfg.workloads:
+        for w in cases(self.cfg, final=final):
             self.control.event("bench-leg", variant=candidate.name, leg=out.name, workload=w.id)
             case = out / w.id
             with self.server(candidate.rev, candidate.flags, case):

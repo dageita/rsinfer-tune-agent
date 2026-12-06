@@ -19,6 +19,7 @@ from .common import TuneError, strict_json, write_json
 from .config import Config
 from .control import Control, Paused, lease
 from .gpu import GPUUnavailable
+from .planner import Planner
 from .profile import read_trace
 from .runner import Runner
 from .source import Sources
@@ -114,10 +115,15 @@ def execute(args):
             for task in cfg.tasks:
                 if task.manual_actions and not cfg.profile.enabled:
                     raise TuneError("manual kernel candidates also require serving profile engagement")
-            if cfg.llm.allow_patches and (not args.allow_model_code or not cfg.tasks or not cfg.profile.enabled):
+            can_patch = args.mode != "doctor" and cfg.llm.allow_patches
+            if can_patch and (not args.allow_model_code or not cfg.tasks or not cfg.profile.enabled):
                 raise TuneError("model source edits need --allow-model-code, tasks and enabled profiling")
-            if cfg.llm.allow_patches and os.getuid() == 0:
+            if can_patch and os.getuid() == 0:
                 raise TuneError("do not run model-generated GPU code as root")
+            if cfg.llm.required:
+                proof = Planner(cfg.llm, check=control.check).probe()
+                write_json(root / "model_check.json", proof)
+                control.event("model-ready", message="external model API admitted before reserving GPU")
             pinned = ()
             if resumed and (root / "gpus.json").is_file():
                 pinned = tuple(d["uuid"] for d in strict_json((root / "gpus.json").read_bytes()))
@@ -224,6 +230,16 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
         if mode == "doctor":
             command.add_argument("--smoke", action="store_true",
                                  help="also cold-start RSInfer and verify the serving/Identity protocol")
+    prepare = modes.add_parser("prepare-scenarios", help="freeze the ShareGPT scenario benchmark for Qwen3.5-9B/L20")
+    prepare.add_argument("config", type=Path)
+    prepare.add_argument("--dataset", type=Path, required=True, help="local ShareGPT JSON")
+    prepare.add_argument("--out", type=Path, required=True, help="new directory for campaign.json and prepared inputs")
+    prepare.add_argument("--search-concurrency", type=int, default=10)
+    sweep = prepare.add_mutually_exclusive_group()
+    sweep.add_argument("--final-concurrencies", help="comma-separated points from the script (default: 20)")
+    sweep.add_argument("--full-sweep", action="store_true", help="opt into all 102 final scenario points")
+    model = modes.add_parser("model-check", help="check external model API/strict JSON without using GPU")
+    model.add_argument("config", type=Path)
     status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--watch", action="store_true")
@@ -247,6 +263,10 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     def terminate(_signum, _frame):
         args.stop_event.set()
 
+    def check():
+        if args.stop_event.is_set():
+            raise Paused()
+
     for sig in previous:
         signal.signal(sig, terminate)
     try:
@@ -256,15 +276,20 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
             request_stop(args.run_dir.resolve())
         elif args.mode == "analyze-trace":
             print(json.dumps(read_trace(args.sqlite, top=args.top), indent=2, ensure_ascii=False))
+        elif args.mode == "prepare-scenarios":
+            from .scenarios import SCRIPT_CONCURRENCIES, prepare
+            cs = SCRIPT_CONCURRENCIES if args.full_sweep else tuple(int(s) for s in (args.final_concurrencies or "20").split(","))
+            print(json.dumps(prepare(args.config, args.dataset, args.out, args.search_concurrency, cs, check=check),
+                             indent=2, ensure_ascii=False))
+        elif args.mode == "model-check":
+            cfg = Config.load(args.config, default_engine=default_engine)
+            print(json.dumps(Planner(cfg.llm, check=check).probe(), indent=2, ensure_ascii=False))
         elif args.mode == "upstream":
             project = vendor.project_root(Path.cwd())
             value = (vendor.status(project) if args.action == "status" else
                      vendor.update(project, args.ref, apply=args.apply))
             print(json.dumps(value, indent=2, ensure_ascii=False))
         elif args.mode == "knowledge":
-            def check():
-                if args.stop_event.is_set():
-                    raise Paused()
             while True:
                 result = knowledge.sync(args.directory.resolve(), check=check)
                 print(json.dumps(result, ensure_ascii=False), flush=True)

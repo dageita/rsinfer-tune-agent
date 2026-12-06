@@ -22,6 +22,8 @@ class PlannerTest(unittest.TestCase):
                 answer = '{"order":["b"]}'
                 if body["model"] == "wrong":
                     answer = '{"order":["unregistered"]}'
+                if body["model"] == "probe":
+                    answer = '{"ready":true}'
                 if self.path == "/v1/messages":
                     out = {"stop_reason": "end_turn", "content": [{"type": "text", "text": answer}]}
                 else:
@@ -73,6 +75,18 @@ class PlannerTest(unittest.TestCase):
         with self.assertRaisesRegex(TuneError, "unknown"):
             Planner(LLM.parse({"provider": "openai_compatible", "base_url": self.url,
                                "model": "wrong", "key_env": ""})).rank(["a", "b"], {})
+
+    def test_model_probe_strict_json_and_minimal_payload(self):
+        cfg = {"provider": "openai_compatible", "base_url": self.url, "model": "probe",
+               "key_env": "", "required": True}
+        self.assertTrue(Planner(LLM.parse(cfg)).probe()["ready"])
+        _, _, payload = self.calls[0]
+        self.assertEqual(json.loads(payload["messages"][-1]["content"]), {"purpose": "rsinfer-tune-model-check"})
+        self.assertLessEqual(payload["max_tokens"], 512)
+        with self.assertRaises(TuneError):
+            Planner(LLM.parse({**cfg, "model": "wrong"})).probe()
+        with self.assertRaisesRegex(TuneError, "need an API provider"):
+            LLM.parse({"provider": "off", "required": True})
 
 
 if __name__ == "__main__":

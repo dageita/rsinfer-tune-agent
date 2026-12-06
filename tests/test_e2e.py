@@ -162,6 +162,7 @@ esac
     def test_serving_to_kernel_with_rejection_and_promotion(self):
         self.cfg["sweeps"] = {"bad_tail": {"--chunked-prefill-size": 512},
                               "good": {"--max-running-requests": 16}}
+        self.cfg["policy"]["adaptive_config"] = True
         passing_action = json.loads(Path(self.action("tune_active", True)).read_text())
         model_requests = []
 
@@ -170,7 +171,8 @@ esac
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 context = json.loads(body["messages"][-1]["content"])
                 model_requests.append(context)
-                answer = {"order": ["bad_tail", "good"]} if "choices" in context else passing_action
+                answer = ({"order": [key for key in ("bad_tail", "good") if key in context["choices"]]}
+                          if "choices" in context else passing_action)
                 result = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(answer)}}]}
                 self.send_response(200)
                 self.end_headers()
@@ -186,7 +188,7 @@ esac
         self.addCleanup(gateway.shutdown)
         self.cfg["llm"] = {"provider": "openai_compatible", "model": "fixture",
                            "base_url": f"http://127.0.0.1:{gateway.server_port}/v1", "key_env": "",
-                           "allow_patches": True, "max_calls": 2}
+                           "allow_patches": True, "max_calls": 3}
         fake_ncu = self.bin / "ncu"
         fake_ncu.write_text('''#!/usr/bin/env python3
 import sys
@@ -203,7 +205,10 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         }]
         run, report = self.run_campaign(model=True)
         self.assertEqual(report["status"], "improved")
-        self.assertEqual(report["model_calls"], 2)
+        self.assertEqual(report["model_calls"], 3)
+        self.assertEqual(model_requests[1]["choices"], ["good"])
+        self.assertEqual(model_requests[1]["recent"][0]["benchmark_feedback"][0]["signal"], "ttft_or_queue")
+        self.assertTrue((run / "config_rounds" / "round-002.json").is_file())
         model_context = model_requests[-1]
         self.assertIn('SPEED = 0.0', model_context["source"][self.rel]["source"])
         self.assertIn("serving_engagement", str(model_context["recent"]))

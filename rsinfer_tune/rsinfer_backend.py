@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .common import TuneError, canonical, obj, process, run, strict_json, write_json
+from .config import cases
 from .evaluators.rsinfer_http import parse_prompts
 from .gpu import Contaminated, GPUUnavailable
 from .measure import serving_sample
@@ -45,7 +46,7 @@ assert count == int(os.environ["TUNE_VISIBLE_GPU_COUNT"]), count
 caps = [".".join(map(str, torch.cuda.get_device_capability(i))) for i in range(count)]
 assert all(c == os.environ["TUNE_COMPUTE_CAP"] for c in caps), caps
 packages = {}
-for package in ("torch", "triton", "flashinfer-python", "transformers", "safetensors", "msgspec",
+for package in ("torch", "triton", "flashinfer-python", "transformers", "tokenizers", "safetensors", "msgspec",
                 "pyzmq", "fastapi", "uvicorn", "mlcommons-loadgen"):
     try:
         packages[package] = version(package)
@@ -260,13 +261,15 @@ class RSInferRunner(Runner):
                   anchor.path, env, preflight / "units.log", "doctor")
         if not self.bench_script.is_file():
             raise TuneError(f"RSInfer HTTP bench client not installed: {self.bench_script}")
-        for workload in self.cfg.workloads:
+        counts = {}
+        for workload in cases(self.cfg, final=True):
             if workload.prompts:
-                try:
-                    rows = parse_prompts(workload.prompts)
-                except (OSError, ValueError) as exc:
-                    raise TuneError(f"{workload.id}: invalid prompts_path: {exc}") from exc
-                if len(rows) < workload.requests + workload.warmup:
+                if workload.prompts not in counts:
+                    try:
+                        counts[workload.prompts] = len(parse_prompts(workload.prompts))
+                    except (OSError, ValueError) as exc:
+                        raise TuneError(f"{workload.id}: invalid prompts_path: {exc}") from exc
+                if counts[workload.prompts] < workload.requests + workload.warmup:
                     raise TuneError(f"{workload.id}: prompt corpus is smaller than requests + warmup")
         dry = preflight / "rsinfer-dry-run"
         self._run([*self._serving_argv(anchor.path, dry, self.cfg.flags), "--dry-run"], anchor.path,
@@ -504,6 +507,8 @@ class RSInferRunner(Runner):
         if w.prompts:
             self.check_input(w.prompts)
             argv += ["--prompts", w.prompts]
+            if w.exact_input_len:
+                argv += ["--require-input-tokens", str(w.input_len)]
             if profile_warm:
                 argv += ["--tail-prompts"]
         if digest(self.bench_script) != self.engine_info["client_sha256"]:
@@ -516,7 +521,7 @@ class RSInferRunner(Runner):
         if (raw_sample.get("backend") != "rsinfer" or raw_sample.get("engine_identity") != expected
                 or not isinstance(load_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", load_sha)):
             raise TuneError("benchmark evidence did not bind to the running RSInfer identity")
-        sample = serving_sample(raw, w, n, exact_input=False)
+        sample = serving_sample(raw, w, n, exact_input=w.exact_input_len)
         if w.prompts:
             self.check_input(w.prompts)
         sample.update(engine_identity=expected, backend="rsinfer", workload_sha256=load_sha)
@@ -526,6 +531,10 @@ class RSInferRunner(Runner):
     def doctor(self, anchor, preflight):
         result = super().doctor(anchor, preflight)
         self.engine_info = result["engine_info"]
+        if self.cfg.benchmark_manifest:
+            from .scenarios import verify_corpus
+            manifest = verify_corpus(self.cfg, result, self.check)
+            write_json(preflight / "scenario_manifest.json", manifest)
         return result
 
     def trace(self, variant, w, patterns, out, *, diagnostic=False):

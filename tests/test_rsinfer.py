@@ -144,6 +144,9 @@ esac
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         config = root / "config.json"
+        search, holdout = root / "search.json", root / "holdout.json"
+        for label, path in (("search", search), ("holdout", holdout)):
+            path.write_text(json.dumps([f"{label} sample {i}" for i in range(8)]))
         config.write_text(json.dumps({
             "engine": "rsinfer", "source_repo": str(repo), "source_commit": sha, "gpu_product": "L20",
             "gpu_count": 1, "gpus": [7], "python": sys.executable, "model_path": str(model), "port": port,
@@ -151,7 +154,10 @@ esac
             "policy": {"max_trials": 1, "final_blocks": 1, "min_gain_pct": 10, "max_noise_pct": 60},
             "profile": {"enabled": True, "requests": 3, "warm_requests": 2},
             "parity_tokens": 4, "parity_prompts": ["stable prompt"],
-            "workloads": [{"id":"probe","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 16,"warmup": 1}],
+            "workloads": [{"id":"probe","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 3,"warmup": 1,
+                           "prompts_path": str(search), "exact_input_len": True}],
+            "final_workloads": [{"id":"holdout","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 3,
+                                 "warmup": 1, "prompts_path": str(holdout), "exact_input_len": True}],
             "gpu_watch": {"poll_s":0.1,"clean_polls":1,"wait_timeout_s":4},
             "timeouts": {"startup":6,"shutdown":7,"http":4,"doctor":6,"bench":6,"profile":5,"mutation":8},
             "output_dir":str(root/"runs"),"lock_dir":str(root/"locks"),
@@ -173,6 +179,10 @@ esac
         report = json.loads((directory/"report.json").read_text())
         self.assertEqual(report["status"], "improved", report)
         self.assertEqual(report["engine"], "rsinfer")
+        self.assertEqual(report["holdout_workloads"], ["holdout"])
+        self.assertTrue((directory / "final/block-01/b1/holdout/sample.json").is_file())
+        self.assertFalse((directory / "trials/t001-config/ab/block-01/b1/holdout").exists())
+        self.assertFalse((directory / "profiles/baseline/holdout").exists())
         candidate, = report["trials"]
         self.assertEqual(candidate["live_probe"]["status"], "verified")
         self.assertEqual(candidate["live_probe"]["base_identity"], candidate["live_probe"]["restored_identity"])
@@ -180,6 +190,7 @@ esac
         leg = json.loads((directory/"trials/t001-config/ab/block-01/b1/probe/sample.json").read_text())
         self.assertEqual(leg["backend"], "rsinfer")
         self.assertIn("engine_identity", leg)
+        self.assertEqual(leg["total_input_tokens"], 12)
         self.assertRegex(leg["workload_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual((directory/"trials/t001-config/ab/block-01/b1/probe/rsinfer-run/stop-timeout.txt").read_text(), "7")
         self.assertTrue((directory/"profiles/baseline/probe/trace.sqlite").is_file())

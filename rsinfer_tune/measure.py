@@ -6,7 +6,7 @@ import statistics as stats
 from pathlib import Path
 
 from .common import TuneError, number, obj, strict_json
-from .config import METRICS, MLPERF_METRICS
+from .config import METRICS, MLPERF_METRICS, cases
 
 COUNTS = ("completed", "total_input_tokens", "total_output_tokens")
 
@@ -29,7 +29,7 @@ def serving_sample(path: Path, workload, requests: int, *, exact_input=True):
     if sample["total_output_tokens"] != requests * workload.output_len:
         raise TuneError(f"{workload.id}: generated token count does not match the fixed workload")
     if exact_input and workload.dataset is None and sample["total_input_tokens"] != requests * workload.input_len:
-        raise TuneError(f"{workload.id}: random token ID input count does not match the workload")
+        raise TuneError(f"{workload.id}: input token count does not match the fixed workload")
     if not math.isclose(sample["output_throughput"], sample["total_output_tokens"] / sample["duration"],
                         rel_tol=1e-3):
         raise TuneError(f"{workload.id}: output throughput inconsistent with measured tokens/duration")
@@ -78,7 +78,7 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
     violations = []
     comparisons = {}
     policy = cfg.policy
-    for w in cfg.workloads:
+    for w in cases(cfg, final=final):
         runs = [[leg[w.id] for leg in block] for block in blocks]
         flat = [leg for block in runs for leg in block]
         _match_load(flat, w)

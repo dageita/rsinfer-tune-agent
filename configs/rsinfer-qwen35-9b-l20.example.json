@@ -1,0 +1,206 @@
+{
+  "engine": "rsinfer",
+  "source_commit": "pinned",
+  "python": "/srv/venvs/rsinfer/bin/python",
+  "model_path": "/srv/models/Qwen3.5-9B",
+  "gpu_product": "L20",
+  "gpu_count": 1,
+  "port": 30000,
+  "rsinfer": {
+    "served_model_name": "Qwen3.5-9B",
+    "cuda_graph": "auto",
+    "dtype": "bf16",
+    "max_rows": 32,
+    "max_context": 6144,
+    "mem_fraction": 0.8,
+    "live_probe": true
+  },
+  "flags": {
+    "sched.overlap": false,
+    "sched.token_budget": 2048,
+    "sched.max_batch": 16,
+    "alloc.radix_cache": true,
+    "plan.graph_buckets": []
+  },
+  "sweeps": {
+    "overlap": {
+      "sched.overlap": true
+    },
+    "prefill_budget_4096": {
+      "sched.token_budget": 4096
+    },
+    "prefill_budget_1024": {
+      "sched.token_budget": 1024
+    },
+    "batch_8": {
+      "sched.max_batch": 8
+    },
+    "batch_24": {
+      "sched.max_batch": 24
+    },
+    "graph_buckets_16": {
+      "plan.graph_buckets": [
+        1,
+        2,
+        4,
+        8,
+        16
+      ]
+    }
+  },
+  "workloads": [
+    {
+      "id": "qa-c10",
+      "role": "mixed",
+      "input_len": 128,
+      "output_len": 256,
+      "requests": 100,
+      "concurrency": 10,
+      "rate": 20,
+      "seed": 20010,
+      "warmup": 8,
+      "exact_input_len": true,
+      "prompts_path": "prompts/search-128.json"
+    },
+    {
+      "id": "text-generation-c10",
+      "role": "decode",
+      "input_len": 128,
+      "output_len": 1024,
+      "requests": 100,
+      "concurrency": 10,
+      "rate": 20,
+      "seed": 21010,
+      "warmup": 8,
+      "exact_input_len": true,
+      "prompts_path": "prompts/search-128.json"
+    },
+    {
+      "id": "summarization-c10",
+      "role": "prefill",
+      "input_len": 1024,
+      "output_len": 256,
+      "requests": 100,
+      "concurrency": 10,
+      "rate": 20,
+      "seed": 23010,
+      "warmup": 8,
+      "exact_input_len": true,
+      "prompts_path": "prompts/search-1024.json"
+    }
+  ],
+  "parity_prompts": [
+    "Explain why matrix multiplication benefits from tiling.",
+    "请用一句话解释连续批处理。",
+    "Write a function to merge two sorted lists in Python."
+  ],
+  "parity_tokens": 16,
+  "policy": {
+    "primary": "text-generation-c10",
+    "objective": "output_throughput",
+    "min_gain_pct": 2,
+    "max_regression_pct": {
+      "p99_ttft_ms": 10,
+      "p99_tpot_ms": 8,
+      "p99_e2e_latency_ms": 10
+    },
+    "aba_requests": 64,
+    "max_noise_pct": 8,
+    "blocks": 1,
+    "final_blocks": 2,
+    "max_trials": 7,
+    "config_trials": 4,
+    "patience": 4,
+    "adaptive_config": true
+  },
+  "profile": {
+    "enabled": true,
+    "workloads": [
+      "text-generation-c10",
+      "summarization-c10"
+    ],
+    "requests": 24,
+    "warm_requests": 16,
+    "min_share_pct": 2,
+    "min_headroom_pct": 0.5,
+    "min_calls": 8
+  },
+  "tasks": [
+    {
+      "id": "qwen35-gdn-packed-decode",
+      "unit": "kernels.triton",
+      "kernel_regex": "fused_recurrent_gated_delta_rule_packed_decode_kernel",
+      "files": [
+        "engine/kernels/triton/fla/fused_recurrent.py"
+      ],
+      "shape_spec": "qwen35-9b-gdn-shapes.json",
+      "shapes": {
+        "single": 1,
+        "batch8": 2,
+        "padded16": 2,
+        "padded24": 1
+      },
+      "evaluator": [
+        "{python}",
+        "{project}/rsinfer_tune/evaluators/rsinfer_gdn_decode.py"
+      ],
+      "ncu_command": [
+        "{python}",
+        "{project}/rsinfer_tune/evaluators/rsinfer_gdn_decode.py",
+        "--profile-shape",
+        "batch8"
+      ],
+      "min_gain_pct": 3,
+      "max_shape_regression_pct": 5,
+      "expected_speedup": 1.25,
+      "max_attempts": 3
+    },
+    {
+      "id": "flashinfer-kv-index",
+      "unit": "kernels.triton",
+      "kernel_regex": "create_flashinfer_kv_indices_triton",
+      "files": [
+        "engine/kernels/triton/kv_indices.py",
+        "engine/kernels/triton/ops.py"
+      ],
+      "shape_spec": "rsinfer-kv-shapes.json",
+      "shapes": {
+        "short": 1,
+        "mixed": 2,
+        "long": 1
+      },
+      "evaluator": [
+        "{python}",
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py"
+      ],
+      "ncu_command": [
+        "{python}",
+        "{project}/rsinfer_tune/evaluators/rsinfer_kv_indices.py",
+        "--profile-shape",
+        "mixed"
+      ],
+      "manual_actions": [
+        "actions/rsinfer-kv-indices-tile256.json"
+      ],
+      "min_gain_pct": 3
+    }
+  ],
+  "llm": {
+    "provider": "off"
+  },
+  "knowledge": {
+    "directory": "../runs/knowledge",
+    "refresh_on_run": false,
+    "learn": true
+  },
+  "output_dir": "../runs",
+  "benchmark_manifest": "../local-bench/qwen35-9b-l20/prepare-scenarios-first.json",
+  "timeouts": {
+    "startup": 900,
+    "shutdown": 120,
+    "bench": 7200,
+    "http": 300,
+    "profile": 600,
+    "kernel": 600
+  }
+}

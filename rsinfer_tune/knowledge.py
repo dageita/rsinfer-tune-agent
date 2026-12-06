@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .common import TuneError, canonical, http, strict_json, write_json
+from .config import cases as phase_cases
 from .control import lease, now
 
 # Hypotheses, not hardware-validated gains or flags to blindly apply.
@@ -161,8 +162,8 @@ def sync(root, *, check=None, clock=None, fetch=None):
 
 def scope(cfg, signature):
     cases = [{k: getattr(w, k) for k in ("id", "role", "requests", "concurrency", "rate", "seed",
-                                         "input_len", "output_len", "flush_cache", "warmup", "slo")}
-             | {"backend": w.mlperf.scenario if w.mlperf else "serving"} for w in cfg.workloads]
+                                         "input_len", "output_len", "flush_cache", "warmup", "slo", "exact_input_len")}
+             | {"backend": w.mlperf.scenario if w.mlperf else "serving"} for w in phase_cases(cfg, final=True)]
     source_files = [v["sha256"] for v in signature["files"].values()]
     identity = {"engine": cfg.engine, "product": cfg.gpu_product, "gpus": cfg.gpu_count,
                 "model_config_sha256": signature["model_config_sha256"],
@@ -170,7 +171,8 @@ def scope(cfg, signature):
                 "cases": cases, "primary": cfg.policy.primary, "objective": cfg.policy.objective,
                 "dataset_digests": [v["sha256"] for v in signature["datasets"].values()],
                 "benchmark": [{"id": w.id, "argv": list(w.mlperf.argv),
-                    "confirmation_argv": list(w.mlperf.confirmation_argv)} for w in cfg.workloads if w.mlperf],
+                    "confirmation_argv": list(w.mlperf.confirmation_argv)} for w in phase_cases(cfg, final=True) if w.mlperf],
+                "holdout": [w.id for w in cfg.final_workloads],
                 "stack": {k: v for k, v in signature["versions"].items() if k != "sgl_kernel"},
                 "driver": [d["driver_version"] for d in signature["gpus"]],
                 "task_shapes": signature["shape_specs"], "fixtures": sorted(source_files),

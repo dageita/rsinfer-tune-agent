@@ -132,6 +132,8 @@ def bench(args):
     def invoke(prompt, at=None):
         queue_ms = 0 if at is None else max(0.0, (time.perf_counter() - at) * 1000)
         row = streamed_completion(args.url, args.model, args.identity, prompt, args.tokens, args.timeout)
+        if args.require_input_tokens is not None and row["input"] != args.require_input_tokens:
+            raise RuntimeError(f"RSInfer reported {row['input']} prompt tokens; expected {args.require_input_tokens}")
         row["ttft"] += queue_ms
         row["e2e"] += queue_ms
         return row
@@ -175,12 +177,15 @@ def main():
     parser.add_argument("--timeout", type=float, required=True)
     parser.add_argument("--rate", type=float, required=True)
     parser.add_argument("--prompts", type=Path)
+    parser.add_argument("--require-input-tokens", type=int, help="verify each response's prompt usage, not just the sum")
     parser.add_argument("--tail-prompts", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not (1 <= args.concurrency <= args.requests and args.tokens >= 2 and args.warmup >= 0
             and args.timeout > 0 and args.rate > 0 and args.prompt_words >= 1):
         parser.error("invalid workload")
+    if args.require_input_tokens is not None and (not args.prompts or args.require_input_tokens < 1):
+        parser.error("--require-input-tokens requires a prepared prompt file and a positive length")
     row = bench(args)
     args.output.write_text(json.dumps(row, allow_nan=False) + "\n", encoding="utf-8")
 

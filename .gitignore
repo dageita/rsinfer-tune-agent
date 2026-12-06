@@ -15,6 +15,9 @@ dist/
 *.pem
 *.key
 credentials.json
+configs/*.local.json
+local-bench/
+runs/
 
 # IDE
 .idea/

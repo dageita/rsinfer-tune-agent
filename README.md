@@ -1,4 +1,4 @@
-# rsinfer_tune v0.4.0 · NVIDIA L20 / H20
+# rsinfer_tune v0.5.0 · NVIDIA L20 / H20
 
 把原 SGLang 调优控制器改造成 **以 RSInfer 作为实际 serving 引擎** 的调优仓库。它使用 RSInfer 的 Unit、控制面与 runtime Identity 做热变更校验，仍用独立、干净的 serving 实例决定是否晋升候选。RSInfer 上游在 **`third_party/RSInfer` Git submodule**，不在该目录直接生成调优补丁。
 
@@ -13,6 +13,14 @@
 ```
 
 [架构分析和上游契约](docs/rsinfer-integration.md) · [控制面设计](docs/control-plane-v2.md) · [旧 SGLang 兼容使用说明](docs/legacy-sglang.md)
+
+## Qwen3.5-9B / 单卡 L20 场景实验
+
+用 [专项配置](configs/rsinfer-qwen35-9b-l20.example.json) 和
+[实验手册](docs/qwen35-9b-l20-experiment.md) 将 `test-inference-scenario.sh` 的六场景迁移到
+RSInfer 原生 serving。先用 `prepare-scenarios` 冻结 ShareGPT 精确 token 长度负载；
+搜索阶段关注少量代表点，最终验证再加入独立留出矩阵。可用 `model-check` 提前验证外部模型 API，
+不需要 Claude Code 或 GPU。真实 CUDA 性能须在目标 L20 实测。
 
 ## 1. 上手：准备上游、模型和环境
 

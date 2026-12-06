@@ -176,17 +176,21 @@ class Workload:
     slo: dict
     mlperf: MLPerf | None = None
     prompts: Path | None = None
+    exact_input_len: bool = False
 
     @classmethod
     def parse(cls, raw, base, engine="sglang"):
         obj(raw, "workload", ("id", "role", "requests", "concurrency", "rate", "seed",
                              "input_len", "output_len", "sharegpt_path", "warmup", "flush_cache",
-                             "slo", "mlperf", "prompts_path"), ("id",))
+                             "slo", "mlperf", "prompts_path", "exact_input_len"), ("id",))
         mlperf = MLPerf.parse(raw["mlperf"], base) if "mlperf" in raw else None
         if engine == "rsinfer" and ("sharegpt_path" in raw or raw.get("flush_cache", False)):
             raise TuneError("RSInfer uses prompts_path (JSON strings) and independent cold legs, not SGLang cache flush")
         if "prompts_path" in raw and (engine != "rsinfer" or mlperf):
             raise TuneError("prompts_path is for RSInfer serving, not for LoadGen or SGLang")
+        exact = boolean(raw.get("exact_input_len", False), "exact_input_len")
+        if exact and (engine != "rsinfer" or mlperf or "prompts_path" not in raw or "input_len" not in raw):
+            raise TuneError("exact_input_len requires RSInfer serving, prompts_path and an input_len in tokens")
         if mlperf is None:
             obj(raw, "serving workload", required=("requests", "concurrency", "output_len"))
         requests = _int(raw.get("requests", 64), "requests", 2, 1_000_000)
@@ -205,7 +209,7 @@ class Workload:
                    boolean(raw.get("flush_cache", engine == "sglang"), "flush_cache"),
                    _metrics(raw.get("slo", {}), "slo", low=1e-6,
                             metrics=MLPERF_METRICS if mlperf else METRICS), mlperf,
-                   _p(base, raw["prompts_path"]) if "prompts_path" in raw else None)
+                   _p(base, raw["prompts_path"]) if "prompts_path" in raw else None, exact)
 
 
 @dataclass(frozen=True)
@@ -223,6 +227,7 @@ class Policy:
     config_trials: int
     patience: int
     aba_requests: int
+    adaptive_config: bool
 
     @classmethod
     def parse(cls, raw, ids):
@@ -242,7 +247,8 @@ class Policy:
                    _int(raw.get("final_blocks", 2), "final_blocks", 1, 10),
                    trials, _int(raw.get("config_trials", min(4, trials)), "config_trials", 0, trials),
                    _int(raw.get("patience", trials), "patience", 1, trials),
-                   _int(raw.get("aba_requests", 96), "aba_requests", 2, 1_000_000))
+                   _int(raw.get("aba_requests", 96), "aba_requests", 2, 1_000_000),
+                   boolean(raw.get("adaptive_config", False), "policy.adaptive_config"))
 
 
 @dataclass(frozen=True)
@@ -319,15 +325,17 @@ class LLM:
     timeout_s: int = 120
     allow_patches: bool = False
     token_field: str = "max_tokens"
+    required: bool = False
 
     @classmethod
     def parse(cls, raw):
         obj(raw, "llm", cls.__dataclass_fields__, ())
         provider = raw.get("provider", "off")
         allow = boolean(raw.get("allow_patches", False), "llm.allow_patches")
+        required = boolean(raw.get("required", False), "llm.required")
         if provider == "off":
-            if allow:
-                raise TuneError("llm.allow_patches requires an API provider")
+            if allow or required:
+                raise TuneError("llm.allow_patches and llm.required need an API provider")
             return cls()
         if provider not in ("openai_compatible", "anthropic"):
             raise TuneError("invalid llm.provider")
@@ -353,7 +361,7 @@ class LLM:
         return cls(provider, base, string(raw.get("model"), "llm.model", 200), key,
                    _int(raw.get("max_calls", 6), "llm.max_calls", 1, 100),
                    _int(raw.get("max_output_tokens", 6000), "llm.max_output_tokens", 128, 32768),
-                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field)
+                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field, required)
 
 
 @dataclass(frozen=True)
@@ -459,6 +467,8 @@ class Config:
     config_dir: Path
     engine: str
     rsinfer: RSInferSettings | None
+    final_workloads: tuple = ()
+    benchmark_manifest: Path | None = None
 
     @classmethod
     def load(cls, path: Path, *, base_dir=None, pinned_commit=None, project=None, default_engine=None):
@@ -507,12 +517,19 @@ class Config:
             raise TuneError("RSInfer has a dedicated HTTP bench client; remove bench_module")
         workloads = tuple(Workload.parse(x, base, engine) for x in
                           seq(raw["workloads"], "workloads", minimum=1, maximum=12))
+        final_workloads = tuple(Workload.parse(x, base, engine) for x in
+                                seq(raw.get("final_workloads", []), "final_workloads", maximum=120))
+        manifest = _p(base, raw["benchmark_manifest"]) if "benchmark_manifest" in raw else None
+        if manifest and not settings:
+            raise TuneError("benchmark_manifest is for a prepared RSInfer scenario suite")
         parity_tokens = _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128)
         if settings and (parity_tokens >= settings.max_context or any(
-                not w.mlperf and w.output_len >= settings.max_context for w in workloads)):
+                not w.mlperf and (w.output_len >= settings.max_context or
+                                  (w.exact_input_len and w.input_len + w.output_len > settings.max_context))
+                for w in (*workloads, *final_workloads))):
             raise TuneError("RSInfer max_context must leave room for prompt tokens")
         ids = [w.id for w in workloads]
-        _distinct(ids, "workload id")
+        _distinct(ids + [w.id for w in final_workloads], "workload id")
         p_raw = obj(raw.get("policy", {}), "policy")
         primary = next((w for w in workloads if w.id == p_raw.get("primary", ids[0])), None)
         if primary is None:
@@ -527,7 +544,7 @@ class Config:
                 (policy.objective, *policy.must_improve_pct, *policy.final_must_improve_pct)):
             raise TuneError("MLPerf Offline has no configured latency gate; use Server for TTFT/TPOT")
         if any(w.mlperf and w.mlperf.scenario == "Offline" and offline_unsupported.intersection(w.slo)
-               for w in workloads):
+               for w in (*workloads, *final_workloads)):
             raise TuneError("MLPerf Offline cannot use latency SLOs")
         flags = flag_map(raw.get("flags", {}), "flags", engine=engine)
         sweeps = {slug(k, "sweep id"): flag_map(v, f"sweep {k}", mutable=True, engine=engine)
@@ -571,7 +588,13 @@ class Config:
                    build, built_paths, {k: _int(v, f"timeout {k}", 1, 43200)
                                         for k, v in times.items()},
                    idle, gpu_count, GPUWatch.parse(raw.get("gpu_watch", {})),
-                   KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base, engine, settings)
+                   KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base, engine, settings,
+                   final_workloads, manifest)
 
     def workload(self, name):
         return next(w for w in self.workloads if w.id == name)
+
+
+def cases(cfg, *, final=False):
+    """Keep held-out workloads separate from search, profiles, and model feedback."""
+    return (*cfg.workloads, *getattr(cfg, "final_workloads", ())) if final else cfg.workloads

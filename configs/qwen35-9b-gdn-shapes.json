@@ -1,0 +1,6 @@
+{
+  "single": {"lanes": 1, "padded": 0, "row_padding": 0},
+  "batch8": {"lanes": 8, "padded": 0, "row_padding": 16},
+  "padded16": {"lanes": 16, "padded": 3, "row_padding": 0},
+  "padded24": {"lanes": 24, "padded": 5, "row_padding": 16}
+}

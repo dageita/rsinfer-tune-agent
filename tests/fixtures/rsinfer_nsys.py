@@ -11,13 +11,27 @@ state = Path("nsys-fixture.json")
 if action == "--version":
     print("fixture 1")
 elif "--help" in options:
-    print("--session --session-new --output --trace --trace-fork-before-exec --cuda-graph-trace --kill "
-          "--sample --cpuctxsw --stop-on-exit")
+    print({
+        # Some releases still mention the rejected options in launch help.
+        "launch": "--session-new --trace --trace-fork-before-exec --cuda-graph-trace\n"
+                  "--sample and --cpuctxsw are not supported by launch; set them on start",
+        "start": "--session --output --stop-on-exit --sample --cpuctxsw",
+        "stop": "--session",
+        "shutdown": "--session --kill",
+    }[action])
 elif action == "launch":
     i = next(i for i, option in enumerate(options) if not option.startswith("--"))
+    switches = {option.split("=", 1)[0] for option in options[:i]}
+    for switch in ("--cpuctxsw", "--sample"):
+        if switch in switches:
+            raise SystemExit(f"ERROR: The {switch} switch is not supported by the launch command")
     p = subprocess.Popen(options[i:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     state.write_text(json.dumps({"command": options[i:], "launch_pid": p.pid}))
 elif action == "start":
+    if not {"--sample=none", "--cpuctxsw=none"}.issubset(options):
+        raise SystemExit("fixture expects CPU sampling and context-switch tracing disabled on start")
+    if "--stop-on-exit=false" in options:
+        raise SystemExit("fixture does not support --stop-on-exit=false without a duration")
     config = json.loads(state.read_text())
     config["out"] = options[options.index("--output")+1]
     state.write_text(json.dumps(config))

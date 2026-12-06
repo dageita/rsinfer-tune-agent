@@ -105,6 +105,8 @@ if a.action == "serve":
 
     HTTPServer((a.host, int(a.port)), Handler).serve_forever()
 elif a.action == "stop":
+    if not root.is_dir():
+        sys.exit(0)  # No runtime was created if the profiler rejected launch.
     (root / "stop-timeout.txt").write_text(a.timeout)
     if state.is_file() and not (root / "stopped").exists():
         try:

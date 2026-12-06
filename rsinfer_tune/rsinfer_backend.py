@@ -279,16 +279,18 @@ class RSInferRunner(Runner):
             for label, subcommand, keys in (
                 ("nsys", None, ()),
                 ("nsys-launch", "launch", ("--session-new", "--trace", "--cuda-graph-trace",
-                                           "--trace-fork-before-exec", "--sample", "--cpuctxsw")),
-                ("nsys-start", "start", ("--session", "--output", "--stop-on-exit")),
+                                           "--trace-fork-before-exec")),
+                ("nsys-start", "start", ("--session", "--output", "--sample", "--cpuctxsw")),
                 ("nsys-stop", "stop", ("--session",)),
                 ("nsys-shutdown", "shutdown", ("--session", "--kill")),
             ):
                 log = preflight / (label + ".log")
                 argv = [self.nsys, subcommand, "--help"] if subcommand else [self.nsys, "--version"]
                 self._run(argv, anchor.path, env, log, "doctor")
-                if any(key not in log.read_text(encoding="utf-8", errors="replace") for key in keys):
-                    raise TuneError(f"Nsight interface missing required options: {log}")
+                advertised = set(re.findall(r"--[a-z][a-z0-9-]*", log.read_text(encoding="utf-8", errors="replace")))
+                missing = sorted(set(keys) - advertised)
+                if missing:
+                    raise TuneError(f"nsys {subcommand} missing required options: {', '.join(missing)}; see {log}")
         return {"recipe": "qwen38", "placement": "dp-per-gpu" if self.cfg.gpu_count > 1 else "single-rank",
                 "cuda_ordinals": self.cuda_ordinals, "client_sha256": digest(self.bench_script),
                 "live_probe": self.live_enabled, "tokenizer_files": self.tokenizer_files}
@@ -424,7 +426,7 @@ class RSInferRunner(Runner):
                         session.profile_session = "rsi" + token
                         command = [self.nsys, "launch", "--session-new=" + session.profile_session,
                                    "--trace=cuda,nvtx,osrt" if diagnostic else "--trace=cuda,nvtx",
-                                   "--sample=none", "--cpuctxsw=none", "--trace-fork-before-exec=true",
+                                   "--trace-fork-before-exec=true",
                                    "--cuda-graph-trace=node", *argv]
                         write_json(out / "nsys-launch.json", command)
                         run(command, cwd=out, env=session.env, log=out / "nsys-launch.log",
@@ -547,7 +549,10 @@ class RSInferRunner(Runner):
             def nsys(*parts):
                 self._run([self.nsys, parts[0], arg, *parts[1:]], out, session.env,
                           out / f"nsys-{parts[0]}.log", "profile")
-            nsys("start", "--output", str(out / "capture"), "--stop-on-exit=false")
+            # Interactive launch can reject these CPU options even if its help
+            # mentions them. Leave auto-stop on exit enabled and stop explicitly
+            # at the end of the warm load window while the engine is still up.
+            nsys("start", "--output", str(out / "capture"), "--sample=none", "--cpuctxsw=none")
             if w.mlperf:
                 sample = self.mlperf(w, out / "load", for_profile=True)
             else:

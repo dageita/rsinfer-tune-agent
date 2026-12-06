@@ -1,8 +1,13 @@
 {
   "engine": "rsinfer",
   "source_commit": "pinned",
+<<<<<<< Updated upstream
   "python": "/src/rsinfer-tune-agent/third_party/RSInfer/.venv/bin/python",
   "model_path": "/models/Qwen3.5-9B",
+=======
+  "python": "/srv/venvs/rsinfer/bin/python",
+  "model_path": "/srv/models/Qwen3.5-9B",
+>>>>>>> Stashed changes
   "gpu_product": "L20",
   "gpu_count": 1,
   "port": 30000,

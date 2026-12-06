@@ -326,6 +326,7 @@ class LLM:
     allow_patches: bool = False
     token_field: str = "max_tokens"
     required: bool = False
+    allow_insecure_http: bool = False
 
     @classmethod
     def parse(cls, raw):
@@ -333,6 +334,7 @@ class LLM:
         provider = raw.get("provider", "off")
         allow = boolean(raw.get("allow_patches", False), "llm.allow_patches")
         required = boolean(raw.get("required", False), "llm.required")
+        allow_http = boolean(raw.get("allow_insecure_http", False), "llm.allow_insecure_http")
         if provider == "off":
             if allow or required:
                 raise TuneError("llm.allow_patches and llm.required need an API provider")
@@ -342,14 +344,16 @@ class LLM:
         base = string(raw.get("base_url"), "llm.base_url").rstrip("/")
         try:
             url = urlsplit(base)
-            port = url.port
-            if (url.username is not None or url.query or url.fragment or not url.hostname
-                    or port == 0 or any(c.isspace() or c == "\\" for c in base)
-                    or (url.scheme != "https" and
-                        not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")))):
-                raise TuneError("llm.base_url needs HTTPS (HTTP only on loopback); no credentials/query")
+            host, port = url.hostname, url.port
         except ValueError as exc:
             raise TuneError("invalid llm.base_url") from exc
+        if (url.scheme not in ("http", "https") or not host or port == 0
+                or url.username is not None
+                or any(c in "\\?#\x7f" or c < "\x20" or c.isspace() for c in base)):
+            raise TuneError("llm.base_url must be a valid HTTP(S) URL without embedded credentials, query, or fragment")
+        if url.scheme == "http" and host not in ("localhost", "127.0.0.1", "::1") and not allow_http:
+            raise TuneError("llm.base_url uses non-loopback HTTP; use HTTPS or set "
+                            "llm.allow_insecure_http=true on a trusted network (plaintext)")
         key = raw.get("key_env", "ANTHROPIC_API_KEY" if provider == "anthropic" else "TUNE_LLM_API_KEY")
         if not isinstance(key, str) or (key and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)):
             raise TuneError("llm.key_env must be an environment variable name or empty")
@@ -361,7 +365,7 @@ class LLM:
         return cls(provider, base, string(raw.get("model"), "llm.model", 200), key,
                    _int(raw.get("max_calls", 6), "llm.max_calls", 1, 100),
                    _int(raw.get("max_output_tokens", 6000), "llm.max_output_tokens", 128, 32768),
-                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field, required)
+                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field, required, allow_http)
 
 
 @dataclass(frozen=True)

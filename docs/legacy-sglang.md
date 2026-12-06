@@ -66,7 +66,7 @@ python3 -m sglang_tune resume /path/to/run-dir
 - 先用 Nsight Systems 的 warm trace 生成 Top-N、`operator_weights.json` 和 Amdahl 排序；权重是**按卡、按场景**的观察量。Amdahl 使用假设的单算子加速比，不是承诺。只有观测到有足够权重的实际 dispatch、完整 GPU rank 和允许的源码/验证合约才路由 kernel lane。
 - 无收益的可运行候选会捕获 A/B 的 CUDA/NVTX/OSRT 诊断 trace。报告连起明显 GPU 空隙、前后 kernel、同进程 CUDA launch，以及可用的 NVTX 或 OS runtime 等待证据，并将摘要反馈给后续提案；没有跨进程请求依赖数据时**不**声称还原了精确的 request critical path。默认每轮重采 incumbent 画像，热点消失、尝试耗尽或 patience 达限则停止。这不意味着每个失败都有明确根因或能自动修复。
 - `tasks` 定义 kernel 正则、允许修改的 SGLang 源文件、shape 权重和 evaluator。示例包含 Triton GQA decode 的固定 FP32 参考、两组 seed、ragged/stride shapes、同步 GPU timing、可选 NCU 和一个 tile 32→64 假设。使用前按模型、TP、dtype 和实测形状改造。候选需先通过微基准、数值和尾 shape 检查，随后在运行 SGLang trace 中证明新 marker 命中，才可进入 A/B。对于 native 扩展需配置可信 `build` 与 `built_pythonpaths`；不允许旧 wheel 冒充候选。更多合约见 `docs/design.md`。
-- 外部 API：`llm.provider` 支持 `openai_compatible` 和 `anthropic`，设置 `base_url`（含 `/v1`）、`model`、`key_env`；真实密钥只通过环境。默认 provider 为 `off`，手工候选仍可走闭环；模型排序只允许预定义参数。自动补丁需要 `allow_patches: true` 和 `run/resume --allow-model-code` 双开关。受限源码不是沙箱：仅在无凭据、有权限/文件/网络隔离的可丢弃非 root GPU worker 上执行模型补丁。
+- 外部 API：`llm.provider` 支持 `openai_compatible` 和 `anthropic`，设置 `base_url`（含 `/v1`）、`model`、`key_env`；真实密钥只通过环境。默认 provider 为 `off`，手工候选仍可走闭环；模型排序只允许预定义参数。自动补丁需要 `allow_patches: true` 和 `run/resume --allow-model-code` 双开关。默认拒绝 root 执行模型补丁；若隔离的可丢弃 GPU 容器必须用 root，在每次启动和恢复时还需加 `--allow-root-model-code`。文件白名单和授权开关都不是沙箱；仍需隔离宿主机、凭据和网络，优先用非 root。
 
 ## 4. Git 溯源和按型号沉淀
 

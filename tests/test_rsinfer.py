@@ -193,6 +193,70 @@ class GPUSelection(unittest.TestCase):
         self.assertEqual(json.loads((run / "input_config.json").read_text())["gpus"], ["7"])
 
 
+class RootModelCode(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rsinfer-root-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.config = self.root / "campaign.json"
+        self.data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
+        self.data.update(source_commit="a" * 40, output_dir="runs", llm={
+            "provider": "openai_compatible", "model": "fixture", "base_url": "https://model.example.invalid/v1",
+            "key_env": "", "required": True, "allow_patches": True,
+        })
+        write_json(self.config, self.data)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch("rsinfer_tune.cli.os.getuid", return_value=501))
+        stack.enter_context(mock.patch("rsinfer_tune.cli.os.geteuid", return_value=0))
+        self.probe = stack.enter_context(mock.patch("rsinfer_tune.cli.Planner.probe", return_value={"ready": True}))
+        self.reserve = stack.enter_context(mock.patch.object(
+            RSInferRunner, "gpu_reservation", side_effect=GPUUnavailable("fixture: stop before GPU work")))
+
+    def invoke(self, mode, path, *options):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main([mode, str(path), *options]), 1)
+        return err.getvalue()
+
+    def test_effective_root_requires_extra_authorization_before_model_or_gpu(self):
+        err = self.invoke("run", self.config, "--gpu", "2", "--allow-model-code")
+        self.assertIn("model-generated GPU code is blocked as root", err)
+        self.assertIn("--allow-root-model-code", err)
+        self.probe.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_root_flag_does_not_bypass_other_model_code_requirements(self):
+        no_profile = {**self.data, "profile": {**self.data["profile"], "enabled": False},
+                      "tasks": [{**task, "manual_actions": []} for task in self.data["tasks"]]}
+        for data, options in ((self.data, ()), ({**self.data, "tasks": []}, ("--allow-model-code",)),
+                              (no_profile, ("--allow-model-code",))):
+            with self.subTest(options=options, tasks=len(data["tasks"]), profile=data["profile"]["enabled"]):
+                write_json(self.config, data)
+                err = self.invoke("run", self.config, "--allow-root-model-code", *options)
+                self.assertIn("model source edits need --allow-model-code, tasks and enabled profiling", err)
+        self.probe.assert_not_called()
+        self.reserve.assert_not_called()
+
+    def test_root_opt_in_is_logged_and_required_again_on_resume(self):
+        opts = ("--allow-model-code", "--allow-root-model-code")
+        self.assertIn("fixture: stop before GPU work", self.invoke("run", self.config, "--gpu", "2", *opts))
+        run, = (self.root / "runs").glob("run-*")
+        self.assertIn("blocked as root", self.invoke("resume", run, "--allow-model-code"))
+        self.assertIn("fixture: stop before GPU work", self.invoke("resume", run, *opts))
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(self.reserve.call_count, 2)
+        events = [json.loads(row) for row in (run / "events.jsonl").read_text().splitlines()]
+        warnings = [event for event in events if event["phase"] == "root-model-code-authorized"]
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(all("does not sandbox" in event["message"] for event in warnings))
+
+    def test_doctor_and_rank_only_can_still_start_as_root(self):
+        self.assertIn("fixture: stop before GPU work", self.invoke("doctor", self.config, "--smoke"))
+        write_json(self.config, {**self.data, "llm": {**self.data["llm"], "allow_patches": False}})
+        self.assertIn("fixture: stop before GPU work", self.invoke("run", self.config))
+        self.assertEqual(self.reserve.call_count, 2)
+
+
 class RSInferCampaign(unittest.TestCase):
     def test_cold_aba_and_native_control_probe(self):
         tmp = tempfile.TemporaryDirectory(prefix="rsinfer-e2e-")

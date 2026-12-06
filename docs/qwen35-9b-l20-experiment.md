@@ -94,6 +94,15 @@ python3 -m rsinfer_tune doctor "$RUN_CFG" --smoke
 python3 -m rsinfer_tune run "$RUN_CFG" --allow-model-code
 ```
 
-`model-check` 无需 GPU，只发送最小 JSON 探针，不发送源码、权重、ShareGPT 样本或实测数据。开启 `llm.required` 时进入 GPU 租约之前也必须通过模型检查；后续个别排序请求失败会记录 fallback。后续模型调用有预算，搜索端点会收到受控的指标、trace 和 kernel 文件片段，不接收原始压测 prompt 或权重。若只做配置排序，设 `allow_patches: false` 且不用 `--allow-model-code`；无模型仍可扫预批准配置和已有手工候选。执行模型生成补丁仅限无凭据、隔离、非 root 的试验 worker；`--allow-model-code` 是显式授权，不是 sandbox。停止后使用同一版本的控制器和相同配置 resume；允许模型补丁的 run 在恢复时仍需该授权。
+`model-check` 无需 GPU，只发送最小 JSON 探针，不发送源码、权重、ShareGPT 样本或实测数据。开启 `llm.required` 时进入 GPU 租约之前也必须通过模型检查；后续个别排序请求失败会记录 fallback。后续模型调用有预算，搜索端点会收到受控的指标、trace 和 kernel 文件片段，不接收原始压测 prompt 或权重。若只做配置排序，设 `allow_patches: false` 且不用 `--allow-model-code`；无模型仍可扫预批准配置和已有手工候选。
+
+默认不允许以 root 执行模型补丁。若试验容器必须以 root 运行，且已隔离宿主机、凭据和网络，可显式添加第二个授权参数：
+
+```bash
+python3 -m rsinfer_tune run "$RUN_CFG" --gpu 2 \
+  --allow-model-code --allow-root-model-code
+```
+
+仍要求非空 `tasks` 和启用 profiling，允许编辑的文件、正确性和性能验收条件不变。Agent 会记录 `root-model-code-authorized` 事件。选项不检查容器隔离，也不是沙箱；仅用于不挂载宿主机敏感目录或 Docker socket 的非特权、可丢弃容器，优先使用非 root。恢复必须用启动该 run 的控制器版本；仍以 root 恢复时需要再次传两个授权参数，无需传 `--gpu`。
 
 本机 CPU 能校验生成集、API 协议、候选门禁和 RSInfer 原生启动/回退；真实 Qwen3.5-9B CUDA dispatch、Nsight、吞吐与延迟需在目标 L20 实测。

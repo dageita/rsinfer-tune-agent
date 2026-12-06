@@ -105,6 +105,7 @@ esac
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
              mock.patch("rsinfer_tune.cli.os.getuid", return_value=501), \
+             mock.patch("rsinfer_tune.cli.os.geteuid", return_value=501), \
              contextlib.redirect_stdout(io.StringIO()):
             execute(Namespace(mode="resume" if resume_dir else "run", config=cfg_file, run_dir=resume_dir,
                               allow_model_code=model))

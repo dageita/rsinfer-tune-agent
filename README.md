@@ -76,7 +76,7 @@ python3 -m rsinfer_tune resume /path/to/run-dir
 
 每个 RSInfer task 指定 `unit`、`kernel_regex`、`files`、`shapes` 和可信 evaluator。只修改声明的 `engine/kernels/**` tracked 文件；Worker Logic Unit 归属由该 pin 的 `unit.toml` 验证。不能改 framework、frontend、harness、model 权重或验收阈值。附带实际 `kernels.triton` 的 **attn.kv_indices@1** 方向，含 ragged/stride/边界 oracle、微基准、NCU、256 tile 假设与实际符号命中。它是可评估候选而非已知提速，可能不命中或被否决。
 
-可继续配置 `llm.provider=openai_compatible` / `anthropic`，直连模型 API，不调用 Claude Code。排序和受限修改只在可用证据之上工作；`--allow-model-code` 和配置 `allow_patches: true` 同时开启才执行生成补丁。执行不受信任代码仍需无凭据、非 root、权限及网络隔离的临时 GPU worker。已有 AKA 输出可在人工审查后转换为 `manual_actions` 并走相同正确性、dispatch、Identity 和 ABA 门禁；不默认调用远程研究代理。
+可继续配置 `llm.provider=openai_compatible` / `anthropic`，直连模型 API，不调用 Claude Code。排序和受限修改只在可用证据之上工作；`--allow-model-code` 和配置 `allow_patches: true` 同时开启才执行生成补丁。默认拒绝 root 执行模型补丁；必须以 root 在隔离、可丢弃的 GPU 容器内运行时，`run` 和 `resume` 要另外传 `--allow-root-model-code`。这只是授权，不检查容器是否安全，也不是沙箱。优先使用非 root，隔离文件、凭据和网络，不使用特权容器或挂载宿主机 Docker socket。已有 AKA 输出可在人工审查后转换为 `manual_actions` 并走相同正确性、dispatch、Identity 和 ABA 门禁；不默认调用远程研究代理。
 
 模型 API 默认要求 HTTPS（回环地址可用 HTTP）。若受信任的网关只提供 HTTP，在同一个 `llm` 对象里填实际的 `http://…` API 前缀并显式设置 `"allow_insecure_http": true`。这不会加密 API Key 或模型请求；不要在公网开启，仍须用环境变量注入 Key。
 

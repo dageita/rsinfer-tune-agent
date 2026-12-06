@@ -129,8 +129,13 @@ def execute(args):
             can_patch = args.mode != "doctor" and cfg.llm.allow_patches
             if can_patch and (not args.allow_model_code or not cfg.tasks or not cfg.profile.enabled):
                 raise TuneError("model source edits need --allow-model-code, tasks and enabled profiling")
-            if can_patch and os.getuid() == 0:
-                raise TuneError("do not run model-generated GPU code as root")
+            if can_patch and (os.getuid() == 0 or os.geteuid() == 0):
+                if not getattr(args, "allow_root_model_code", False):
+                    raise TuneError("model-generated GPU code is blocked as root; use a non-root user or pass "
+                                    "--allow-root-model-code only in an isolated, disposable GPU container")
+                control.event("root-model-code-authorized", message=(
+                    "WARNING: model-generated code may run with root privileges; "
+                    "--allow-root-model-code authorizes this but does not sandbox the code"))
             if cfg.llm.required:
                 proof = Planner(cfg.llm, check=control.check).probe()
                 write_json(root / "model_check.json", proof)
@@ -238,6 +243,10 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
         command.add_argument("run_dir" if mode == "resume" else "config", type=Path)
         command.add_argument("--allow-model-code", action="store_true",
                              help="allow model-authored patches only on a disposable dedicated worker")
+        if mode in ("run", "resume"):
+            command.add_argument("--allow-root-model-code", action="store_true",
+                                 help="additionally authorize model-authored code as root; "
+                                      "only use in an isolated, disposable GPU container")
         if mode in ("doctor", "run"):
             command.add_argument("--gpu", "--gpus", dest="gpu_selectors", action="append",
                                  metavar="INDEX_OR_UUID[,..]",

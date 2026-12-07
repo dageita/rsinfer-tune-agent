@@ -67,6 +67,8 @@ python3 -m rsinfer_tune run "$RUN_CFG" --gpu 2
 
 排查 Nsight：在 `preflight/nsys.log` 查看版本；在失败 workload 的 `profiles/` 子目录查看 `nsys-launch.log`、`nsys-start.log`、`nsys-stop.log` 或 `export.log`。RSInfer 在 `nsys launch` 设置 CUDA/NVTX tracing 和 CUDA Graph 粒度；预热后才在 `nsys start` 用 `--sample=none --cpuctxsw=none` 关闭 CPU 采样和上下文切换采集，并在压测窗口结束后显式 `nsys stop`。有些版本的 `launch --help` 仍提到这两个开关，但执行 `launch` 时会拒绝它们。`doctor --smoke` 不采集 trace，不能代替实际 profiling 验证。
 
+`nsys launch` 可能在 RSInfer 服务存活时一直不退出。控制器托管它的生命周期，按 `timeouts.startup` 等待本次引擎的启动回执与 `/health`，而不是按 `timeouts.doctor` 等 `launch` 退出。预热、采集和导出仍需要真实引擎和 trace；不会因为 launcher 退出码为 0 而跳过就绪检查。
+
 ## 4. 外部模型接入：不需要 Claude Code
 
 控制器本身就是 Agent 编排。支持 OpenAI-compatible **Chat Completions** 或 Anthropic **Messages** API 直连。Qwen3.5-9B 是**被测服务**；外部模型是**优化提案者**，不要把被测 RSInfer HTTP 端口配置成模型网关。示例（填入实际 endpoint、model ID；不是固定推荐）：

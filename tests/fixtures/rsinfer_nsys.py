@@ -27,6 +27,8 @@ elif action == "launch":
             raise SystemExit(f"ERROR: The {switch} switch is not supported by the launch command")
     p = subprocess.Popen(options[i:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     state.write_text(json.dumps({"command": options[i:], "launch_pid": p.pid}))
+    # Model a launch CLI that stays in the foreground until the server stops.
+    sys.exit(p.wait())
 elif action == "start":
     if not {"--sample=none", "--cpuctxsw=none"}.issubset(options):
         raise SystemExit("fixture expects CPU sampling and context-switch tracing disabled on start")

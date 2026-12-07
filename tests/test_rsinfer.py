@@ -19,7 +19,7 @@ from rsinfer_tune.config import Config
 from rsinfer_tune.evaluators.rsinfer_http import streamed_completion, workload_digest
 from rsinfer_tune.gpu import GPUUnavailable
 from rsinfer_tune.measure import _counts
-from rsinfer_tune.rsinfer_backend import RSInferRunner, live_skip
+from rsinfer_tune.rsinfer_backend import EngineSession, RSInferRunner, live_skip
 from rsinfer_tune.runner import Runner
 from rsinfer_tune.source import git
 from rsinfer_tune import vendor
@@ -257,6 +257,51 @@ class RootModelCode(unittest.TestCase):
         self.assertEqual(self.reserve.call_count, 2)
 
 
+class RSInferReadiness(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rsinfer-readiness-")
+        self.addCleanup(temp.cleanup)
+        out = Path(temp.name)
+        self.session = EngineSession(out / "rsinfer-run", out, {}, profile_session="fixture")
+        self.log = out / "nsys-launch.log"
+        self.log.write_text("fixture launcher detail\n")
+        self.runner = mock.Mock()
+        self.runner.cfg.timeouts = {"startup": 1}
+        self.runner._api.return_value = b'{"status":"ok"}'
+        self.identity = "0123456789abcdef"
+
+    def receipt(self):
+        write_json(self.session.run_dir / "control/control.json", {"control": "tcp://127.0.0.1:22998",
+            "result": {"status": "committed", "new_identity": self.identity}})
+
+    def ready(self, status):
+        launcher = mock.Mock()
+        launcher.poll.return_value = status
+        return RSInferRunner._ready(self.runner, self.session, launcher, self.log)
+
+    def test_profiling_can_start_with_a_live_or_successfully_detached_launcher(self):
+        self.receipt()
+        for status in (None, 0):
+            with self.subTest(status=status):
+                self.assertEqual(self.ready(status), self.identity)
+        self.assertEqual(self.runner._api.call_args_list, [mock.call("/health", timeout=2)] * 2)
+
+    def test_failed_profiler_or_exited_foreground_server_is_rejected(self):
+        self.receipt()
+        with self.assertRaisesRegex(TuneError, r"nsys launch exited 7 .*nsys-launch\.log\nfixture launcher detail"):
+            self.ready(7)
+        self.session.profile_session = ""
+        with self.assertRaisesRegex(TuneError, "RSInfer launcher exited 0"):
+            self.ready(0)
+        self.runner._api.assert_not_called()
+
+    def test_successful_detach_still_needs_readiness_before_startup_deadline(self):
+        self.runner.cfg.timeouts["startup"] = 0
+        with self.assertRaisesRegex(TuneError, r"RSInfer startup timed out .*nsys-launch\.log"):
+            self.ready(0)
+        self.runner._api.assert_not_called()
+
+
 class RSInferCampaign(unittest.TestCase):
     def test_cold_aba_and_native_control_probe(self):
         tmp = tempfile.TemporaryDirectory(prefix="rsinfer-e2e-")
@@ -347,8 +392,10 @@ esac
         self.assertEqual(leg["total_input_tokens"], 12)
         self.assertRegex(leg["workload_sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual((directory/"trials/t001-config/ab/block-01/b1/probe/rsinfer-run/stop-timeout.txt").read_text(), "7")
-        self.assertTrue((directory/"profiles/baseline/probe/trace.sqlite").is_file())
-        self.assertTrue((directory/"profiles/after-t001-config/probe/trace.sqlite").is_file())
+        for stage in ("baseline", "after-t001-config"):
+            trace_dir = directory / "profiles" / stage / "probe"
+            self.assertTrue((trace_dir / "trace.sqlite").is_file())
+            self.assertTrue((trace_dir / "rsinfer-run/stopped").is_file())
         subprocess.run(["bash", "-n", directory / "delivery/launch.sh"], check=True)
         self.assertEqual(git(repo,"rev-parse","HEAD").strip(), sha)
         self.assertTrue(list((directory/"repo").glob(".git")))

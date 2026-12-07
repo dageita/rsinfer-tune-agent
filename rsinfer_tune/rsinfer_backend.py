@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .common import TuneError, canonical, obj, process, run, strict_json, write_json
+from .common import TuneError, canonical, obj, process, run, strict_json, tail, write_json
 from .config import cases
 from .evaluators.rsinfer_http import parse_prompts
 from .gpu import Contaminated, GPUUnavailable
@@ -316,13 +316,18 @@ class RSInferRunner(Runner):
             raise TuneError("RSInfer topology did not place each rank on its reserved GPU")
         return config
 
-    def _ready(self, session, proc=None):
-        end = time.monotonic() + self.cfg.timeouts["startup"]
+    def _ready(self, session, proc, log):
+        timeout = self.cfg.timeouts["startup"]
+        end = time.monotonic() + timeout
         message = ""
         while True:
             self.check()
-            if proc is not None and proc.poll() is not None:
-                raise TuneError(f"RSInfer engine exited at startup; see {session.run_dir.parent}")
+            status = proc.poll()
+            # A successful detached Nsight launch is not proof of readiness;
+            # it still needs the same control receipt and HTTP health check.
+            if status is not None and not (session.profile_session and status == 0):
+                name = "nsys launch" if session.profile_session else "RSInfer launcher"
+                raise TuneError(f"{name} exited {status} before RSInfer readiness; see {log}\n{tail(log)}")
             try:
                 ready = obj(strict_json((session.run_dir / "control" / "control.json").read_bytes()),
                             "RSInfer startup readiness")
@@ -347,7 +352,7 @@ class RSInferRunner(Runner):
                 except TuneError as error:
                     message = str(error)
             if time.monotonic() >= end:
-                raise TuneError(f"RSInfer startup timed out: {message}; see {session.run_dir.parent}")
+                raise TuneError(f"RSInfer startup timed out ({timeout}s): {message}; see {log}")
             self.control.wait(0.2, self.check)
 
     def _check_runtime(self, session, log, expected=None):
@@ -420,7 +425,6 @@ class RSInferRunner(Runner):
         try:
             with ExitStack() as stack:
                 stack.enter_context(self.monitor.owners.track_engine(token))
-                proc = None
                 try:
                     if capture:
                         session.profile_session = "rsi" + token
@@ -429,12 +433,16 @@ class RSInferRunner(Runner):
                                    "--trace-fork-before-exec=true",
                                    "--cuda-graph-trace=node", *argv]
                         write_json(out / "nsys-launch.json", command)
-                        run(command, cwd=out, env=session.env, log=out / "nsys-launch.log",
-                            timeout=self.cfg.timeouts["doctor"], check=self.check, leave_successful_group=True)
+                        log = out / "nsys-launch.log"
                     else:
-                        proc = stack.enter_context(process(argv, cwd=rev.path, env=session.env,
-                                                           log=out / "server.log", track=self.monitor.owners.track))
-                    session.identity = self._ready(session, proc)
+                        command, log = argv, out / "server.log"
+                    # Nsight may wait for the serving process to exit. Keep the
+                    # launcher owned while we use the live engine; never wait
+                    # for it to exit before checking readiness or starting a trace.
+                    proc = stack.enter_context(process(command, cwd=out if capture else rev.path, env=session.env,
+                                                       log=log, track=self.monitor.owners.track,
+                                                       leave_successful_group=capture))
+                    session.identity = self._ready(session, proc, log)
                     self._verify_boot_input(session.run_dir, flags)
                     self._check_runtime(session, out / "status-start.json", session.identity)
                     write_json(out / "engine_identity.json", {"commit": rev.commit, "requested": flags,

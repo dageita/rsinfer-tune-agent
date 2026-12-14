@@ -10,6 +10,7 @@ from .config import Task, case_primary, cases, double_check_only_final, flag_map
 from .control import now
 from .discovery import observed_routes
 from .gpu import GPUUnavailable
+from .experiment_history import publish
 from .knowledge import learn, retrieve
 from .measure import compare_kernel, compare_serving
 from .planner import METHODS, Planner, compact_profiles, config_rank, diagnose, scenario_feedback
@@ -74,6 +75,16 @@ class Campaign:
                                            on_call=self.on_model_call, calls=self.state["model_calls"],
                                            trace_dir=root / "model-dialogues" / self.control.session, event=self.control.event, retry_transport=True)
         self.restore_records()
+        if self.state["records"]:
+            self.publish_experience()
+
+    def publish_experience(self):
+        kb = getattr(self.cfg, "knowledge", None)
+        if kb is not None and kb.learn:
+            try:
+                publish(kb.directory, self.root, state=self.state)
+            except (TuneError, OSError) as error:
+                self.event("knowledge-write-failed", message=str(error))
 
     @staticmethod
     def describe(candidate):
@@ -309,6 +320,10 @@ class Campaign:
         return self.trials >= self.cfg.policy.max_trials or (
             not goal and self.state["stale"] >= self.cfg.policy.patience)
 
+    def historical_config_rejections(self):
+        return [row["flags"] for row in self.state.get("knowledge", {}).get("rejected_configs", [])
+                if row["parent_commit"] == self.current.rev.commit and row["parent_flags"] == self.current.flags]
+
     def rank_options(self, options):
         s = self.state
         recent = [{k: row[k] for k in ("trial", "status", "action", "benchmark_feedback", "repair_context") if k in row}
@@ -340,11 +355,13 @@ class Campaign:
             return None
         recent = [r for r in self.state["records"] if r["kind"] == "config"]
         tested = [r["flags"] for r in recent if r.get("commit") == self.current.rev.commit and "flags" in r]
+        tested.extend(self.historical_config_rejections())
         context = {"gpu": self.cfg.gpu_product, "objective": self.cfg.policy.objective,
                    "current_flags": self.current.flags, "allowed_keys": sorted(self.cfg.flags),
                    "optimization_goal": getattr(self.cfg.policy, "optimization_goal", ""),
                    "max_rows": self.cfg.rsinfer.max_rows, "configured_sweeps": self.cfg.sweeps,
                    "tested_flags": tested, "profiles": compact_profiles(self.profiles),
+                   "historical_evidence": self.state.get("knowledge", {}).get("trial_history", []),
                    "recent": [{k: r[k] for k in ("trial", "action", "status", "gain_pct", "benchmark_feedback")
                                if k in r} for r in recent[-5:]]}
         out = self.root / "config_rounds" / f"round-{self.trials + 1:03d}.json"
@@ -379,10 +396,12 @@ class Campaign:
         if self.cutoff() or self.trials >= limit:
             return None
         effective = self.runner.effective_flags
+        rejected = self.historical_config_rejections()
         if self.cfg.policy.adaptive_config:
             tried = {row["action"]["id"] for row in s["records"] if row["kind"] == "config"}
             options = {k: flags for k, flags in self.cfg.sweeps.items() if k not in tried and
-                       effective({**self.current.flags, **flags}) != effective(self.current.flags)}
+                       effective({**self.current.flags, **flags}) != effective(self.current.flags)
+                       and {**self.current.flags, **flags} not in rejected}
             if not options:
                 return self.generate_config_trial()
             order, ranker = self.rank_options(options)
@@ -403,7 +422,8 @@ class Campaign:
             ident = s["order"][i]
             flags = self.cfg.sweeps[ident]
             s["cursor"] += 1
-            if effective({**self.current.flags, **flags}) != effective(self.current.flags):
+            merged = {**self.current.flags, **flags}
+            if effective(merged) != effective(self.current.flags) and merged not in rejected:
                 return self.new_trial("config", {"id": ident, "flags": flags, "ranker": s["config_ranker"]})
             self.save()
         return self.generate_config_trial()
@@ -495,7 +515,8 @@ class Campaign:
                 result = self.planner.search_kernel(
                     routes, workloads, {**summary, "declined": declined, "editable_source": sources,
                                         "supporting_traces": compact_profiles(self.profiles),
-                                        "recent": self.kernel_search_context()}, round_number=self.trials + 1)
+                                        "recent": self.kernel_search_context()},
+                    round_number=self.trials + 1)
             except (TuneError, OSError) as exc:
                 declined = {"reason": str(exc)}
                 self.event("planner-fallback", message=f"kernel search: {exc}")
@@ -554,7 +575,8 @@ class Campaign:
                    "acceptance_workload": verification, "headroom_floor_pct": floor,
                    "optimization_goal": self.cfg.policy.optimization_goal,
                    "profiles": compact_profiles(profiles),
-                   "recent": self.kernel_search_context()}
+                   "recent": self.kernel_search_context(),
+                   "historical_evidence": state.get("knowledge", {}).get("trial_history", [])}
         eligible = dict(list(choices.items())[:5])
         selected = next(iter(eligible), None)
         direction = None
@@ -636,6 +658,7 @@ class Campaign:
                         {"gpu": self.cfg.gpu_product, "objective": self.cfg.policy.objective,
                          "optimization_goal": getattr(self.cfg.policy, "optimization_goal", ""),
                          "profiles": compact_profiles(self.profiles),
+                         "historical_evidence": s.get("knowledge", {}).get("trial_history", []),
                          "recent": [{k: row[k] for k in ("trial", "status", "gain_pct", "reason", "violations")
                                      if k in row} for row in s["records"][-5:]]},
                         field="routes", round_number=self.trials + 1)
@@ -714,6 +737,7 @@ class Campaign:
                     choices, {"optimization_goal": goal, "objective": self.cfg.policy.objective,
                               "primary_workload": self.cfg.policy.primary,
                               "required_gain_pct": self.cfg.policy.min_gain_pct, "flags": self.current.flags, "profiles": compact_profiles(self.profiles),
+                              "historical_evidence": self.state.get("knowledge", {}).get("trial_history", []),
                               "recent": [{k: row[k] for k in ("trial", "status", "reason", "gain_pct", "hypothesis")
                                           if k in row} for row in self.state["records"][-5:]]},
                     field="routes", round_number=self.trials + 1)
@@ -1027,6 +1051,7 @@ class Campaign:
             self.state["next_profile"] = f"after-{trial}"
         self.save()
         self.restore_records()
+        self.publish_experience()
         detail = row.get("reason") or next(iter(row.get("violations", ())), "")
         if "gain_pct" in row:
             detail = f"{row['gain_workload']}: {row['gain_pct']:+.2f}% | {detail}"
@@ -1130,6 +1155,7 @@ class Campaign:
                   "no eligible candidates remain")
         self.event("finished", message=f"{outcome['status']} | {reason} | "
                    f"{self.trials}/{self.cfg.policy.max_trials} trials", state="completed")
+        self.publish_experience()
         return outcome["status"]
 
     def deliver(self, winner, status, final, error):

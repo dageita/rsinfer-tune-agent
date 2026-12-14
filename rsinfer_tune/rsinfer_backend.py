@@ -142,6 +142,19 @@ def live_skip(plan):
     return None
 
 
+def live_reload_summary(plan):
+    result = []
+    for proc in plan["procs"]:
+        reload = proc.get("reload")
+        if not reload:
+            continue
+        units = [row.get("manifest", {}).get("unit", {}).get("id")
+                 for row in (reload.get("units_to_reload") or []) if isinstance(row, dict)]
+        result.append({"proc": proc.get("proc"), "units": [unit for unit in units if unit],
+                       "changed_modules": reload.get("changed_modules", [])})
+    return result
+
+
 @dataclass
 class EngineSession:
     run_dir: Path
@@ -639,20 +652,25 @@ class RSInferRunner(Runner):
                             "planned_identity": new}
             else:
                 applied = self._transaction(session, out / "apply.json", *target, *wait)
-                if applied["status"] != "committed" or applied["old_identity"] != old or applied["new_identity"] != new:
+                if (applied["status"] != "committed" or applied["old_identity"] != old or
+                        applied["new_identity"] != new or applied.get("restarted")):
                     raise TuneError("RSInfer apply did not commit its prechecked identity")
                 session.identity = self._check_runtime(session, out / "status-applied.json", new)
                 parity_ok = self.parity(out / "after") == probes
                 reverted = self._transaction(session, out / "revert.json", "--source", str(anchor.rev.path),
                                              "--config", canonical(restored), *wait)
-                if reverted["status"] != "committed" or reverted["old_identity"] != new or reverted["new_identity"] != old:
+                if (reverted["status"] != "committed" or reverted["old_identity"] != new or
+                        reverted["new_identity"] != old or reverted.get("restarted")):
                     raise TuneError("RSInfer reverse apply did not restore the exact baseline identity")
                 session.identity = self._check_runtime(session, out / "status-restored.json", old)
                 if self.parity(out / "restored") != probes or not parity_ok:
                     raise TuneError("RSInfer live candidate or rollback changed the greedy output")
                 evidence = {"status": "verified", "base_identity": old, "candidate_identity": new,
                             "restored_identity": session.identity, "change_id": applied.get("change_id"),
-                            "restore_change_id": reverted.get("change_id")}
+                            "restore_change_id": reverted.get("change_id"), "same_processes": True,
+                            "source_changed": candidate.rev.commit != anchor.rev.commit,
+                            "reloads": live_reload_summary(applied["plan"]),
+                            "rollback_reloads": live_reload_summary(reverted["plan"])}
             self._control(session, out / "history.json", "logs")
             write_json(out / "live_probe.json", evidence)
             return evidence

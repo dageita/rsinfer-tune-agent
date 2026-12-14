@@ -434,6 +434,32 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             c.profile_sample(v, "qa-c40", {}, c.root / "different", "changed")
             self.assertEqual(c.capture_profile.call_count, 3)
 
+    def test_history_publishes_each_conclusion_and_only_excludes_exact_measured_negative_configs(self):
+        from rsinfer_tune.experiment_history import publish, relevant
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / "run-fixture"
+            knowledge = root / "knowledge"
+            write_json(run / "run_meta.json", {"engine": "rsinfer", "source_commit": "base"})
+            write_json(run / "input_config.json", {"engine": "rsinfer", "gpu_product": "L20", "model_path": "/models/test"})
+            state = {"knowledge": {"scope": "exact"}, "records": []}
+            row = {"trial": "t001-config", "status": "rejected", "kind": "config", "parent_commit": "base",
+                   "parent_flags": {"x": 1}, "flags": {"x": 2}, "failure_stage": "serving_ab",
+                   "action": {"id": "x2"}, "gain_pct": -1.0, "violations": ["throughput fell"]}
+            state["records"].append(row)
+            publish(knowledge, run, state=state, status={"state": "running"})
+            self.assertIn("t001-config", (run / "experience.md").read_text())
+            state["records"].append({**row, "trial": "t002-config", "reason": "Connection refused", "flags": {"x": 3}})
+            publish(knowledge, run, state=state, status={"state": "running"})
+            self.assertIn("t002-config", (run / "experience.md").read_text())
+            found, rejected = relevant(knowledge, "L20", "rsinfer", "test", "exact")
+            self.assertEqual([item["trial"] for item in found], ["t001-config"])
+            self.assertEqual([item["flags"] for item in rejected], [{"x": 2}])
+            related, rejected = relevant(knowledge, "L20", "rsinfer", "test", "different")
+            self.assertEqual(related[0]["comparison_scope"], "related")
+            self.assertEqual(rejected, [])
+
     def test_shared_settings_and_phase_selection(self):
         from rsinfer_tune.config import cases
         from rsinfer_tune.scenarios import configured_matrix

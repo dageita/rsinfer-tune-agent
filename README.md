@@ -101,7 +101,7 @@ python3 -m rsinfer_tune knowledge sync runs/knowledge
 python3 -m rsinfer_tune knowledge watch runs/knowledge  # 常驻：按 Asia/Shanghai 日期增量查
 ```
 
-可设 `knowledge.refresh_on_run: true` 让长任务后台刷新；默认离线。公共源包括 RSInfer、社区库和 Atrex GPU Wiki，保留 revision/来源但只作为未验证提案线索。run 固定知识库快照，只沉淀完整最终 AB 通过的结果。
+可设 `knowledge.refresh_on_run: true` 让长任务后台刷新；默认离线。公共源包括 RSInfer、社区库和 Atrex GPU Wiki，保留 revision/来源但只作为未验证提案线索。run 固定知识库快照，每轮写入候选证据，通过完整最终 A/B 验收后另行写入胜出配置。
 
 关键产物：`checkpoint.json`、`repo/`、`profiles/`、`trials/`（含 `live/`、`ab/`、独立 `serving/`）、`candidate_pool/`、`report.json` / `report.md`。用新 checkout 切到 `base_commit`，若有 `winner.patch` 则 `git apply --index`，然后以 `delivery/launch.sh /path/to/checkout /path/to/empty-runtime-dir` 复验原 GPU 分配。脚本检查源码树和 CUDA ordinals，不部署生产。
 
@@ -235,6 +235,21 @@ effective flags, workload ID and capture mode. Rejection reuses incumbent
 traces, marker checks can rematch cached kernel counts, and promotion collects
 only missing traces for the new incumbent. Extra diagnostic captures are
 reserved for measured regressions outside configured limits.
+
+### Experiment experience and hot updates
+
+Each concluded trial updates `experience.md` and the configured knowledge
+directory's per-run evidence card. Future runs read measured outcomes into
+model context. Automatic config exclusion is limited to nonpositive measured
+results with an exact experiment scope, parent revision and parent flags.
+Transport, startup and proposal failures do not exclude a direction.
+
+Re-index existing runs and refresh the report:
+
+    python3 -m rsinfer_tune history --runs-dir runs --out docs/experiment-history.md
+
+See [the local experiment analysis](docs/experiment-lessons.md) for the
+transferable findings and the RSInfer live-update evidence.
 
 ### Profile retention
 

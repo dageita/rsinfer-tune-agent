@@ -20,3 +20,9 @@ Reuse clean trace evidence for an identical source revision, flags, workload
 and capture mode. Profile a new incumbent, a newly relevant workload, or a
 material regression whose cause would change the next experiment. A rejected
 candidate does not warrant re-profiling the unchanged baseline.
+
+Treat local trial history as measurement evidence scoped to its tested source,
+configuration, hardware, workload and metric. A promoted candidate with no
+final delivery is provisional. Learn from an isolated kernel gain that failed
+serving validation without treating it as a deployment improvement. Do not
+infer a performance loss from a transport, proposal, or startup failure.

@@ -20,6 +20,7 @@ from .common import TuneError, strict_json, write_json
 from .config import Config, gpu_selectors
 from .control import Control, Paused, lease
 from .gpu import GPUUnavailable
+from . import experiment_history
 from .planner import Planner
 from .profile import read_trace
 from .profile_storage import prune_profiles
@@ -365,6 +366,10 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     follow.add_argument("--out", type=Path, required=True, help="new JSON template")
     model = modes.add_parser("model-check", help="check external model API/strict JSON without using GPU")
     model.add_argument("config", type=Path)
+    history = modes.add_parser("history", help="index local run evidence and regenerate the experience report")
+    history.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    history.add_argument("--knowledge-dir", type=Path)
+    history.add_argument("--out", type=Path, default=Path("docs/experiment-history.md"))
     status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--watch", action="store_true")
@@ -401,6 +406,22 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     try:
         if args.mode == "status":
             show_status(args.run_dir.resolve(), args.watch, args.stop_event)
+        elif args.mode == "history":
+            directory = args.knowledge_dir or (args.runs_dir / "knowledge")
+            cards = []
+            for root in sorted(args.runs_dir.glob("run-*")):
+                check()
+                if root.is_symlink():
+                    continue
+                card = experiment_history.read_run(root)
+                if card is None:
+                    continue
+                cards.append(card)
+                if not is_active(root):
+                    with lease(root / ".run.lock"):
+                        experiment_history.publish(directory, root)
+            experiment_history.export_markdown(cards, args.out)
+            print(f"Indexed {len(cards)} runs and {sum(len(card['trials']) for card in cards)} trials. Report: {args.out}")
         elif args.mode == "stop":
             request_stop(args.run_dir.resolve())
         elif args.mode == "prune-profiles":

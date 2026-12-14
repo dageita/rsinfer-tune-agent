@@ -421,6 +421,9 @@ esac
         card_path = root / "runs/knowledge/branches/L20" / (directory.name + ".json")
         self.assertEqual(json.loads(card_path.read_text())["gain_workload"], "check-probe")
         self.assertEqual(candidate["live_probe"]["status"], "verified")
+        self.assertTrue(candidate["live_probe"]["same_processes"])
+        self.assertEqual(candidate["live_probe"]["reloads"], [])
+        self.assertIn("t001-config", (directory / "experience.md").read_text())
         self.assertEqual(candidate["live_probe"]["base_identity"], candidate["live_probe"]["restored_identity"])
         self.assertNotEqual(candidate["live_probe"]["candidate_identity"], candidate["live_probe"]["base_identity"])
         block = directory / "trials/t001-config/ab/block-01"

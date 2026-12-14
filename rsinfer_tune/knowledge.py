@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from .common import TuneError, canonical, http, strict_json, write_json
 from .config import all_cases
 from .control import lease, now
+from .experiment_history import relevant
 
 # Hypotheses, not hardware-validated gains or flags to blindly apply.
 BRANCHES = {
@@ -198,12 +199,14 @@ def retrieve(cfg, signature):
             measured.append(card)
         if len(measured) == 5:
             break
+    history, rejected_configs = relevant(
+        root, cfg.gpu_product, getattr(cfg, "engine", ""), Path(getattr(cfg, "model_path", "")).name, key)
     public = read_optional(root / "community.json", {}).get("sources", {})
     wiki = read_optional(root / "gpu_wiki.json", {})
     arch = {"L20": "ada", "H20": "hopper"}[cfg.gpu_product]
     cards = sorted(wiki.get("cards", []), key=lambda card: card["arch"] != arch)
     return {"branch": cfg.gpu_product, "seed": BRANCHES[cfg.gpu_product], "scope": key,
-            "measured": measured,
+            "measured": measured, "trial_history": history, "rejected_configs": rejected_configs,
             "gpu_wiki": [card for card in cards if card["arch"] in (arch, "generic")
                          and card["product"].lower() in ("any", cfg.gpu_product.lower())][:10],
             "community": {key: {"status": v["status"], "repo": v["repo"], "checked_day": v.get("checked_day"),

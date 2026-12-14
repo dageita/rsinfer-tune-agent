@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import threading
 import time
@@ -11,14 +12,19 @@ from .common import TuneError, write_json
 from .control import now
 
 ARCH = {"L20": "8.9", "H20": "9.0"}
+RETIRE_GRACE_S = 5
 
 
 class Contaminated(TuneError):
     """A polled measurement period is unusable; never count it as a tuning failure."""
 
+    def __init__(self, message, *, foreign_activity=False):
+        super().__init__(message)
+        self.foreign_activity = foreign_activity
+
 
 class GPUUnavailable(TuneError):
-    """An infrastructure wait exhausted its configured limit."""
+    """GPU health or cleanup could not be established."""
 
 
 def snapshot(smi, env, uuids, timeout):
@@ -52,7 +58,7 @@ def snapshot(smi, env, uuids, timeout):
             # MPS's server PID does not identify the context's clients.
             if not pid.isdecimal() or int(pid) <= 0 or "M" in mode.split("+"):
                 raise TuneError(f"unverifiable GPU owner (MPS/PID) on {uid}")
-            processes.append({"pid": int(pid), "type": mode})
+            processes.append({"pid": int(pid), "type": mode, "used_memory": p.findtext("used_memory")})
         seen[uid] = {"processes": processes,
                      "utilization": gpu.findtext("utilization/gpu_util"),
                      "used_memory": gpu.findtext("fb_memory_usage/used")}
@@ -61,11 +67,18 @@ def snapshot(smi, env, uuids, timeout):
     return seen
 
 
+def memory_mib(value):
+    match = re.fullmatch(r"\s*(\d+)\s*MiB\s*", value or "")
+    return int(match[1]) if match else None
+
+
 def process_identity(pid):
     """Linux /proc: (parent, process group, session, start ticks)."""
     try:
         s = Path(f"/proc/{pid}/stat").read_text()
         fields = s[s.rfind(")") + 2:].split()
+        if fields[0] in ("Z", "X"):
+            return None
         return tuple(int(fields[i]) for i in (1, 2, 3, 19))
     except (OSError, IndexError, ValueError):
         return None
@@ -141,7 +154,10 @@ class Monitor:
         self.halt = threading.Event()
         self.thread = threading.Thread(target=self._loop, name="sglang-gpu-monitor", daemon=True)
         self.epoch, self.clean, self.last = 0, 0, None
-        self.state, self.blockers = "starting", []
+        self.last_busy_epoch = 0
+        self.recent_allocations = {}
+        self.retiring = False
+        self.state, self.blockers, self.unattributed = "starting", [], {}
 
     def __enter__(self):
         self.thread.start()
@@ -151,27 +167,100 @@ class Monitor:
         self.halt.set()
         self.thread.join(self.cfg.query_timeout_s + 1)
 
+    @contextmanager
+    def retire_engine(self):
+        # Serialize the transition with NVML snapshots. Keep only allocations
+        # positively attributed to this engine while its owners were live.
+        with self.poll_lock:
+            self.retiring = True
+        try:
+            yield
+        finally:
+            with self.poll_lock:
+                self.retiring = False
+                expires = time.monotonic() + RETIRE_GRACE_S
+                for rows in self.recent_allocations.values():
+                    for pid, (start, size, until) in rows.items():
+                        rows[pid] = (start, size, min(until, expires))
+
+    def _occupancy(self, devices):
+        foreign, unattributed, draining = [], {}, {}
+        clock = time.monotonic()
+        for uid, stats in devices.items():
+            live = set()
+            rows = self.recent_allocations.setdefault(uid, {})
+            ghost_pids = []
+            sizes = {}
+            for proc in stats["processes"]:
+                pid = proc["pid"]
+                sizes[pid] = memory_mib(proc.get("used_memory"))
+                before = process_identity(pid)
+                is_owned = self.owners.owns(pid)
+                current = process_identity(pid) if is_owned or pid in rows else before
+                if is_owned and current is not None and current == before:
+                    live.add(pid)
+                    rows[pid] = (current[3], sizes[pid], float("inf"))
+                    continue
+                previous = rows.get(pid)
+                if (current is None and previous and clock <= previous[2]
+                        and (sizes[pid] is None or sizes[pid] <= (previous[1] or 0))):
+                    ghost_pids.append(pid)
+                    if sizes[pid] is None and previous[1] is not None:
+                        sizes[pid] = previous[1]
+                else:
+                    foreign.append({"uuid": uid, **proc})
+            # Bound anonymous memory to missing allocations previously seen on
+            # this GPU. A live process with a reused PID never gets credit.
+            budget = 0
+            for pid, (start, size, until) in list(rows.items()):
+                if pid in live:
+                    continue
+                identity = process_identity(pid)
+                if (identity is not None and (identity[3] != start or not self.retiring)
+                        or clock > until):
+                    del rows[pid]
+                    continue
+                rows[pid] = (start, size, min(until, clock + RETIRE_GRACE_S))
+                if pid not in sizes:
+                    budget += size or 0
+            total = memory_mib(stats.get("used_memory"))
+            excess = total - sum(sizes.values()) if total is not None and None not in sizes.values() else 0
+            tolerance = self.cfg.unattributed_memory_mib
+            if excess > tolerance + budget:
+                unattributed[uid] = excess
+            elif ghost_pids or excess > tolerance or (self.retiring and live):
+                draining[uid] = {"pids": ghost_pids, "unattributed_memory_mib": max(0, excess)}
+            else:
+                self.recent_allocations[uid] = {pid: row for pid, row in rows.items() if pid in live}
+        return foreign, unattributed, draining
+
     def poll(self):
         with self.poll_lock:
-            error, foreign, devices = None, [], {}
+            error, foreign, devices, unattributed, draining = None, [], {}, {}, {}
             try:
                 devices = self.read()
-                for uid, stats in devices.items():
-                    for proc in stats["processes"]:
-                        if not self.owners.owns(proc["pid"]):
-                            foreign.append({"uuid": uid, **proc})
+                foreign, unattributed, draining = self._occupancy(devices)
             except (TuneError, OSError) as exc:
                 error = str(exc)
             with self.state_lock:
-                self.state = "unobservable" if error else "busy" if foreign else "clean"
-                self.blockers = foreign
+                if error:
+                    self.state = "unobservable"
+                elif foreign or unattributed:
+                    self.state = "busy"
+                else:
+                    self.state = "draining" if draining else "clean"
+                self.blockers, self.unattributed = foreign, unattributed
                 self.last = time.monotonic()
                 if self.state == "clean":
                     self.clean += 1
                 else:
                     self.clean = 0
-                    self.epoch += 1
-                data = {"state": self.state, "foreign": foreign, "error": error, "epoch": self.epoch,
+                    if self.state != "draining":
+                        self.epoch += 1
+                    if self.state == "busy":
+                        self.last_busy_epoch = self.epoch
+                data = {"state": self.state, "foreign": foreign, "unattributed_memory_mib": unattributed,
+                        "retiring_allocations": draining, "error": error, "epoch": self.epoch,
                         "clean_polls": self.clean, "sampled_at": now(), "devices": devices}
             write_json(self.out, data)
 
@@ -191,29 +280,41 @@ class Monitor:
             time.monotonic() - self.last <= 2 * self.cfg.poll_s + self.cfg.query_timeout_s)
 
     def wait_clean(self, group):
-        begin = time.monotonic()
-        waited = False
+        unobservable_since = None
+        last_state = None
         while True:
             self.control.check()
             with self.state_lock:
-                if self.clean >= self.cfg.clean_polls and self._fresh() and self.state == "clean":
+                state = self.state if self._fresh() else "unobservable"
+                if self.clean >= self.cfg.clean_polls and state == "clean":
                     ticket = self.epoch
                     break
-                reason = f"{self.state}; foreign PIDs: {[p['pid'] for p in self.blockers]}"
-            if not waited:
+                reason = f"{state}; foreign PIDs: {[p['pid'] for p in self.blockers]}"
+                if self.unattributed:
+                    reason += f"; unattributed memory (MiB): {self.unattributed}"
+            if state != last_state:
                 self.control.event("waiting-gpu", group=group, state="waiting_gpu", message=reason)
-                waited = True
-            if self.cfg.wait_timeout_s and time.monotonic() - begin >= self.cfg.wait_timeout_s:
-                raise GPUUnavailable(f"GPU readiness timed out: {reason}")
+                last_state = state
+            # Foreign workloads may legitimately run longer than a monitor health timeout.
+            if state == "unobservable":
+                clock = time.monotonic()
+                if unobservable_since is None:
+                    unobservable_since = clock
+                if self.cfg.wait_timeout_s and clock - unobservable_since >= self.cfg.wait_timeout_s:
+                    raise GPUUnavailable(f"GPU readiness timed out: {reason}")
+            else:
+                unobservable_since = None
             self.control.wait(min(self.cfg.poll_s, 0.25))
-        if waited:
+        if last_state is not None:
             self.control.event("gpu-ready", group=group, state="running")
         return ticket
 
     def check(self, ticket):
         with self.state_lock:
-            if self.epoch != ticket or self.state != "clean" or not self._fresh():
-                raise Contaminated(f"GPU occupancy did not remain clean (epoch {ticket}→{self.epoch}, {self.state})")
+            if self.epoch != ticket or self.state not in ("clean", "draining") or not self._fresh():
+                raise Contaminated(
+                    f"GPU occupancy did not remain clean (epoch {ticket}→{self.epoch}, {self.state})",
+                    foreign_activity=self.last_busy_epoch > ticket)
 
     def barrier(self, ticket):
         self.poll()

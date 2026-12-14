@@ -17,12 +17,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .common import TuneError, canonical, obj, process, run, strict_json, tail, write_json
-from .config import cases
+from .config import all_cases
 from .evaluators.rsinfer_http import parse_prompts
-from .gpu import Contaminated, GPUUnavailable
+from .gpu import Contaminated, GPUUnavailable, process_identity
 from .measure import serving_sample
 from .profile import read_trace
-from .runner import Runner, digest, model_files
+from .runner import Runner, ServingInterrupted, digest, model_files
 from .source import git
 
 LAUNCHER = "deploy/rsinfer.py"
@@ -150,6 +150,7 @@ class EngineSession:
     identity: str = ""
     profile_session: str = ""
     roster: tuple | None = None
+    launcher: object = None
 
 
 class RSInferRunner(Runner):
@@ -203,7 +204,7 @@ class RSInferRunner(Runner):
     def _serving_argv(self, source, run_dir, flags):
         s = self.settings
         return self._deploy(source, "serve", self.cfg.model_path, "--source", source, "--run", run_dir,
-                            "--host", "127.0.0.1", "--control-host", "127.0.0.1", "--port", self.cfg.port,
+                            "--host", "127.0.0.1", "--control-host", "127.0.0.1", "--port", self.port,
                             "--gpus", ",".join(map(str, self.cuda_ordinals)), "--served-model-name",
                             s.served_model_name, "--dtype", s.dtype, "--max-rows", s.max_rows,
                             "--max-context", s.max_context, "--mem-fraction", s.mem_fraction,
@@ -262,7 +263,7 @@ class RSInferRunner(Runner):
         if not self.bench_script.is_file():
             raise TuneError(f"RSInfer HTTP bench client not installed: {self.bench_script}")
         counts = {}
-        for workload in cases(self.cfg, final=True):
+        for workload in all_cases(self.cfg):
             if workload.prompts:
                 if workload.prompts not in counts:
                     try:
@@ -270,7 +271,10 @@ class RSInferRunner(Runner):
                     except (OSError, ValueError) as exc:
                         raise TuneError(f"{workload.id}: invalid prompts_path: {exc}") from exc
                 if counts[workload.prompts] < workload.requests + workload.warmup:
-                    raise TuneError(f"{workload.id}: prompt corpus is smaller than requests + warmup")
+                    raise TuneError(f"{workload.id}: {workload.prompts} has "
+                                    f"{counts[workload.prompts]} prompts; needs "
+                                    f"{workload.requests + workload.warmup} "
+                                    f"({workload.requests} requests + {workload.warmup} warmup)")
         dry = preflight / "rsinfer-dry-run"
         self._run([*self._serving_argv(anchor.path, dry, self.cfg.flags), "--dry-run"], anchor.path,
                   env, preflight / "rsinfer-plan.log", "doctor")
@@ -300,7 +304,7 @@ class RSInferRunner(Runner):
         topo = obj(strict_json((directory / "topology.json").read_bytes()), "RSInfer topology")
         expected = {"weights.path": str(self.cfg.model_path), "frontend.model": self.settings.served_model_name,
                     "frontend.tokenizer_path": str(self.settings.tokenizer_path or self.cfg.model_path),
-                    "frontend.http_bind": "127.0.0.1", "frontend.http_port": self.cfg.port,
+                    "frontend.http_bind": "127.0.0.1", "frontend.http_port": self.port,
                     "model.dtype": self.settings.dtype, "sched.domains": self.cfg.gpu_count,
                     "batch.max_rows": self.settings.max_rows, "batch.max_context_len": self.settings.max_context,
                     "holder.mem_fraction": self.settings.mem_fraction, "plan.cuda_graph": self.settings.cuda_graph,
@@ -326,6 +330,8 @@ class RSInferRunner(Runner):
             # A successful detached Nsight launch is not proof of readiness;
             # it still needs the same control receipt and HTTP health check.
             if status is not None and not (session.profile_session and status == 0):
+                if status < 0 and not session.profile_session:
+                    super()._check_service(proc)
                 name = "nsys launch" if session.profile_session else "RSInfer launcher"
                 raise TuneError(f"{name} exited {status} before RSInfer readiness; see {log}\n{tail(log)}")
             try:
@@ -370,8 +376,17 @@ class RSInferRunner(Runner):
                 or any(p.get("state") != "RUNNING" for p in procs)
                 or any(p.get("identity") != current for p in procs)
                 or any(not self._is_owned_worker(p) for p in procs)):
+            if self.service_check is not None:
+                self.check()  # Distinguish a lost process from a malformed roster.
             raise TuneError("RSInfer process role/PID ownership mismatch or process lost")
-        roster = tuple(sorted((p["proc"], p.get("local_pid")) for p in procs))
+        roster = []
+        for row in procs:
+            pid = row["local_pid"]
+            snapshot = process_identity(pid)
+            if snapshot is None:
+                raise ServingInterrupted(f"RSInfer {row['proc']} (PID {pid}) exited")
+            roster.append((row["proc"], pid, snapshot[3]))
+        roster = tuple(sorted(roster))
         if session.roster is None:
             session.roster = roster
         elif roster != session.roster:
@@ -379,6 +394,13 @@ class RSInferRunner(Runner):
         if expected is not None and current != expected:
             raise TuneError(f"RSInfer identity drift: {expected} → {current}")
         return current
+
+    def _check_service(self, session):
+        super()._check_service(session.launcher)
+        for role, pid, start in session.roster:
+            current = process_identity(pid)
+            if current is None or current[3] != start:
+                raise ServingInterrupted(f"RSInfer {role} (PID {pid}) exited during measurement")
 
     def _is_owned_worker(self, row):
         pid = row.get("local_pid")
@@ -406,8 +428,15 @@ class RSInferRunner(Runner):
                 except (OSError, TuneError):
                     pass  # Nsight can auto-exit when the launched app dies; engine stop above is authoritative.
 
+    def _startup_port_conflict(self, error, attempt):
+        if super()._startup_port_conflict(error, attempt):
+            return True
+        logs = (attempt / "rsinfer-run/host-a/snapshots/.run").glob("frontend-*/log")
+        return any(re.search(r"address already in use|EADDRINUSE", tail(log), re.IGNORECASE)
+                   for log in logs)
+
     @contextmanager
-    def server(self, rev, flags, out, *, capture=False, diagnostic=False):
+    def _server_attempt(self, rev, flags, out, *, capture=False, diagnostic=False):
         out.mkdir(parents=True, exist_ok=True)
         self.check()
         env = self.prepare(rev)
@@ -416,14 +445,13 @@ class RSInferRunner(Runner):
             raise TuneError("model snapshot changed after preflight")
         if model_files(self.settings.tokenizer_path or self.cfg.model_path) != self.tokenizer_files:
             raise TuneError("tokenizer snapshot changed after preflight")
-        self._available(self.cfg.port)
         token = uuid.uuid4().hex
         session = EngineSession(out / "rsinfer-run", rev.path, {**env, "RSI_TUNE_ENGINE_TOKEN": token})
         argv = self._serving_argv(rev.path, session.run_dir, flags)
         write_json(out / "launch.json", {"engine": "rsinfer", "revision": rev.commit,
                                           "flags": flags, "argv": argv, "run": str(session.run_dir)})
         try:
-            with ExitStack() as stack:
+            with ExitStack() as shutdown, ExitStack() as stack:
                 stack.enter_context(self.monitor.owners.track_engine(token))
                 try:
                     if capture:
@@ -442,6 +470,7 @@ class RSInferRunner(Runner):
                     proc = stack.enter_context(process(command, cwd=out if capture else rev.path, env=session.env,
                                                        log=log, track=self.monitor.owners.track,
                                                        leave_successful_group=capture))
+                    session.launcher = proc
                     session.identity = self._ready(session, proc, log)
                     self._verify_boot_input(session.run_dir, flags)
                     self._check_runtime(session, out / "status-start.json", session.identity)
@@ -453,6 +482,7 @@ class RSInferRunner(Runner):
                     self._clean(rev)
                 finally:
                     self.session = None
+                    shutdown.enter_context(self.monitor.retire_engine())
                     self._cleanup(session, out)
         finally:
             self.session = None
@@ -548,6 +578,9 @@ class RSInferRunner(Runner):
         return result
 
     def trace(self, variant, w, patterns, out, *, diagnostic=False):
+        profile_kind = "critical-path" if diagnostic else "operator"
+        self.control.event("profile-startup", workload=w.id,
+                           message=f"{variant.name} | {profile_kind} | starting instrumented server")
         with self.server(variant.rev, variant.flags, out, capture=True, diagnostic=diagnostic) as session:
             if not w.mlperf:
                 warm = min(w.requests, max(w.concurrency, self.cfg.profile.warm_requests))
@@ -560,6 +593,8 @@ class RSInferRunner(Runner):
             # Interactive launch can reject these CPU options even if its help
             # mentions them. Leave auto-stop on exit enabled and stop explicitly
             # at the end of the warm load window while the engine is still up.
+            self.control.event("profile-capture", workload=w.id,
+                               message=f"{variant.name} | warmed up | capturing Nsight timeline")
             nsys("start", "--output", str(out / "capture"), "--sample=none", "--cpuctxsw=none")
             if w.mlperf:
                 sample = self.mlperf(w, out / "load", for_profile=True)
@@ -570,6 +605,8 @@ class RSInferRunner(Runner):
         reports = sorted(out.glob("capture*.nsys-rep"))
         if len(reports) != 1 or not reports[0].stat().st_size:
             raise TuneError(f"expected one warm-window Nsight Systems report in {out}")
+        self.control.event("profile-export", workload=w.id,
+                           message=f"{variant.name} | {sample['completed']} requests | exporting and analyzing capture")
         db = out / "trace.sqlite"
         self._run([self.nsys, "export", "--type=sqlite", "--output", db, reports[0]],
                   variant.rev.path, self.prepare(variant.rev), out / "export.log", "profile")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import fcntl
 import hashlib
 import io
@@ -18,7 +19,7 @@ from subprocess import TimeoutExpired
 from .common import TuneError, canonical, http, obj, process, run, strict_json, tail, write_json
 from .control import Control, fresh, now
 from .gpu import ARCH, Contaminated, GPUUnavailable, Monitor, snapshot
-from .config import cases
+from .config import all_cases, case_primary, cases
 from .measure import kernel_sample, serving_sample
 from .mlperf import read_mlperf
 from .profile import ncu_focus, read_trace
@@ -84,13 +85,26 @@ def model_files(root):
     return files
 
 
+class PortRangeExhausted(TuneError):
+    """No port in the configured range could start a serving engine."""
+
+
+class ServingInterrupted(GPUUnavailable):
+    """A verified serving process disappeared before its workload finished."""
+
+
+class _PortInUse(TuneError):
+    """The loopback address already belongs to another listener."""
+
+
 class Runner:
     engine_dir = "python"
     import_probe = IMPORT_PROBE
+    service_check = None
 
     def __init__(self, cfg, project, root, control=None):
         self.cfg, self.project, self.root = cfg, project, root
-        self.base_url = f"http://127.0.0.1:{cfg.port}"
+        self.port = cfg.port
         self.gpus = []
         self.prepared = set()
         self.control = control or Control(root)
@@ -119,9 +133,11 @@ class Runner:
         self.control.check()
         if self.ticket is not None:
             self.monitor.check(self.ticket)
+        if self.service_check is not None:
+            self.service_check()
 
-    def guarded(self, label, path, fn):
-        """All legs of an evidence group share an epoch. Never reuse a partial group."""
+    def guarded(self, label, path, fn, *, service_retries=0):
+        """Run one measurement atomically with respect to observed GPU occupancy."""
         if self.ticket is not None:
             raise TuneError("nested GPU measurement group")
         retries = 0
@@ -137,7 +153,8 @@ class Runner:
                 try:
                     value = fn(out)
                 except (TuneError, OSError) as error:
-                    if not isinstance(error, Contaminated):
+                    if isinstance(error, ServingInterrupted) or not isinstance(
+                            error, (Contaminated, GPUUnavailable)):
                         self.monitor.barrier(self.ticket)  # contamination is not a candidate rejection
                     raise
                 self.monitor.barrier(self.ticket)
@@ -145,9 +162,17 @@ class Runner:
             except Contaminated as error:
                 write_json(out / "evidence.json", {**evidence, "state": "discarded", "reason": str(error)})
                 self.control.event("measurement-discarded", group=label, message=str(error))
-                retries += 1
-                if self.cfg.gpu_watch.max_retries and retries > self.cfg.gpu_watch.max_retries:
-                    raise GPUUnavailable(f"GPU retry budget reached for {label}") from error
+                if not error.foreign_activity:
+                    retries += 1
+                    limit = self.cfg.gpu_watch.max_retries
+                    if limit and retries > limit:
+                        raise GPUUnavailable(f"GPU monitor retry budget reached for {label}") from error
+            except ServingInterrupted as error:
+                write_json(out / "evidence.json", {**evidence, "state": "interrupted", "reason": str(error)})
+                if not service_retries:
+                    raise
+                service_retries -= 1
+                self.control.event("service-interrupted", group=label, message=str(error))
             except (KeyboardInterrupt, TuneError, OSError) as error:
                 write_json(out / "evidence.json", {**evidence, "state": "interrupted" if isinstance(
                     error, KeyboardInterrupt) else "failed", "reason": str(error)})
@@ -162,7 +187,12 @@ class Runner:
     def gpu_reservation(self, pinned=()):
         if platform.system() != "Linux":
             raise TuneError("doctor/run need a Linux L20/H20 worker. Use unittest for CPU-only validation.")
-        for name in (self.smi, "git", *((self.nsys,) if self.cfg.profile.enabled else ())):
+        smi = shutil.which(self.smi, path=self.env.get("PATH"))
+        if not smi:
+            raise TuneError(f"missing required command: {self.smi}")
+        # Use the same executable for inventory and occupancy after activating the venv.
+        self.smi = smi
+        for name in ("git", *((self.nsys,) if self.cfg.profile.enabled else ())):
             if not shutil.which(name, path=self.env.get("PATH")):
                 raise TuneError(f"missing required command: {name}")
         if not self.cfg.python.is_file() or not os.access(self.cfg.python, os.X_OK):
@@ -231,7 +261,6 @@ class Runner:
             except TuneError:
                 pass  # Ownership monitor below must establish visibility before any GPU work.
         self.cfg.lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_start = time.monotonic()
         waited = False
         while True:
             self.control.check()
@@ -271,9 +300,6 @@ class Runner:
             if not waited:
                 self.control.event("waiting-gpu-lock", state="waiting_gpu", message="another tuning process holds a GPU lock")
                 waited = True
-            timeout = self.cfg.gpu_watch.wait_timeout_s
-            if timeout and time.monotonic() - lock_start >= timeout:
-                raise GPUUnavailable("timed out waiting for selected GPU locks")
             self.control.wait(min(self.cfg.gpu_watch.poll_s, 1))
 
     def checkout_env(self, rev, caches):
@@ -331,7 +357,7 @@ class Runner:
         cmds = [
             ("server", [self.cfg.python, "-m", "sglang.launch_server", "--help"]),
         ]
-        serving = [w for w in cases(self.cfg, final=True) if not w.mlperf]
+        serving = [w for w in all_cases(self.cfg) if not w.mlperf]
         if serving:
             cmds.append(("bench", [self.cfg.python, "-m", self.cfg.bench_module, "--help"]))
         if self.cfg.profile.enabled:
@@ -370,7 +396,7 @@ class Runner:
     def doctor(self, anchor, preflight):
         env = self.prepare(anchor)
         engine_info = self.doctor_engine(anchor, env, preflight)
-        serving = [w for w in cases(self.cfg, final=True) if not w.mlperf]
+        serving = [w for w in all_cases(self.cfg) if not w.mlperf]
         self.specs = {}
         fingerprint_files = set()
         for arg in self.expand(self.cfg.build, anchor, preflight):
@@ -402,7 +428,7 @@ class Runner:
                                        "sha256": hashlib.sha256(raw).hexdigest()}
         if self.cfg.benchmark_manifest:
             fingerprint_files.add(self.cfg.benchmark_manifest)
-        for workload in cases(self.cfg, final=True):
+        for workload in all_cases(self.cfg):
             if workload.dataset and not workload.dataset.is_file():
                 raise TuneError(f"local ShareGPT dataset not found: {workload.dataset}")
             if workload.prompts:
@@ -446,6 +472,12 @@ class Runner:
             "versions": {k: v for k, v in packages.items() if k not in {"sglang", "engine_source"}},
             "nsys_version": (preflight / "nsys.log").read_text().strip() if self.cfg.profile.enabled else None,
         }
+        if self.cfg.llm.skills:
+            from .tuning_skills import load_skills
+
+            guidance = load_skills(self.cfg.llm.skills)
+            write_json(preflight / "tuning_skills.json", guidance)
+            signature["tuning_skills_sha256"] = digest(preflight / "tuning_skills.json")
         write_json(preflight / "inputs.json", signature)
         self.dataset_digests = datasets
         self.bench_client = (anchor, env)
@@ -467,8 +499,67 @@ class Runner:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("127.0.0.1", port))
+                s.listen(1)
             except OSError as exc:
-                raise TuneError(f"loopback port {port} is not available: {exc}") from exc
+                if exc.errno == errno.EADDRINUSE:
+                    raise _PortInUse(f"loopback port {port} is already in use") from exc
+                raise TuneError(f"cannot check loopback port {port}: {exc}") from exc
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def _startup_port_conflict(self, error, attempt):
+        return bool(re.search(r"address already in use|EADDRINUSE", str(error), re.IGNORECASE))
+
+    @contextmanager
+    def server(self, rev, flags, out, *, capture=False, diagnostic=False):
+        """Reuse the last serving port and advance only on a listener conflict."""
+        first = preferred = self.port
+        last = min(65535, self.cfg.port + self.cfg.port_search_span)
+        launched = False
+        try:
+            for port in range(first, last + 1):
+                self.check()
+                try:
+                    self._available(port)
+                except _PortInUse as exc:
+                    self.control.event("port-unavailable", message=str(exc), port=port)
+                    continue
+                self.port = port
+                attempt = out / f"port-{port}" if launched else out
+                launched = True
+                with ExitStack() as stack:
+                    try:
+                        session = stack.enter_context(self._server_attempt(
+                            rev, flags, attempt, capture=capture, diagnostic=diagnostic))
+                    except (GPUUnavailable, Contaminated):
+                        raise
+                    except TuneError as exc:
+                        # The engine's own cleanup has already run. A listener that
+                        # remains can be a competing launch between probe and bind.
+                        self.check()
+                        try:
+                            self._available(port)
+                        except _PortInUse:
+                            pass
+                        else:
+                            if not self._startup_port_conflict(exc, attempt):
+                                raise
+                        self.control.event("port-unavailable", port=port,
+                                           message=f"loopback port {port} conflicted during startup; see {attempt}")
+                        continue
+                    write_json(out / "endpoint.json", {"port": port, "url": self.base_url,
+                                                       "startup_artifacts": str(attempt)})
+                    preferred = port
+                    if port != first:
+                        self.control.event("port-fallback", port=port,
+                                           message=f"serving on loopback port {port} (previous {first})")
+                    yield session
+                    return
+            raise PortRangeExhausted(f"no available loopback serving port in {first}–{last}")
+        finally:
+            self.port = preferred
 
     def effective_flags(self, flags):
         return {k: v for k, v in flags.items() if v is not False and v is not None}
@@ -481,7 +572,7 @@ class Runner:
 
     def launch_argv(self, flags):
         return [str(self.cfg.python), "-m", "sglang.launch_server", "--host", "127.0.0.1",
-                "--port", str(self.cfg.port), "--model-path", str(self.cfg.model_path),
+                "--port", str(self.port), "--model-path", str(self.cfg.model_path),
                 "--tp-size", str(self.cfg.gpu_count),
                 *flag_argv(flags)]
 
@@ -489,14 +580,18 @@ class Runner:
         return http(self.base_url + endpoint, body=body, timeout=timeout or self.cfg.timeouts["http"],
                     local=True, check=self.check)
 
+    def _check_service(self, proc):
+        status = proc.poll()
+        if status is not None:
+            raise ServingInterrupted(f"serving launcher exited ({status}) during measurement")
+
     @contextmanager
-    def server(self, rev, flags, out, *, capture=False, diagnostic=False):
+    def _server_attempt(self, rev, flags, out, *, capture=False, diagnostic=False):
         out.mkdir(parents=True, exist_ok=True)
         env = self.prepare(rev)
         if model_files(self.cfg.model_path) != self.model_files:
             raise TuneError("model snapshot files changed after preflight")
         self.check()
-        self._available(self.cfg.port)
         self._clean(rev)
         argv = self.launch_argv(flags)
         if capture:
@@ -506,19 +601,21 @@ class Runner:
                     "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "--kill=sigterm",
                     "--output", str(out / "capture"), *argv]
         write_json(out / "launch.json", {"argv": argv, "revision": rev.commit, "flags": flags})
-        with process(argv, cwd=rev.path, env=env, log=out / "server.log", track=self.monitor.owners.track) as p:
+        with ExitStack() as shutdown, process(
+                argv, cwd=rev.path, env=env, log=out / "server.log", track=self.monitor.owners.track) as p:
             try:
                 expiry = time.monotonic() + self.cfg.timeouts["startup"]
                 while True:
                     self.check()
                     if p.poll() is not None:
+                        if p.returncode < 0 and not capture:
+                            self._check_service(p)
                         raise TuneError(f"SGLang exited before readiness: {tail(out / 'server.log')}")
                     try:
                         self._api("/health", timeout=2)
-                        if p.poll() is not None:
-                            raise TuneError("launcher exited during readiness probe")
+                        self._check_service(p)
                         break
-                    except Contaminated:
+                    except (Contaminated, ServingInterrupted):
                         raise
                     except TuneError as exc:
                         if time.monotonic() >= expiry:
@@ -526,6 +623,7 @@ class Runner:
                         self.control.wait(0.25, self.check)
                 yield p
             finally:
+                shutdown.enter_context(self.monitor.retire_engine())
                 # Let Nsight stop the profiled target (including children it launched),
                 # before the generic process-group cleanup. Ctrl+C is Nsight's normal shutdown.
                 if capture and p.poll() is None:
@@ -605,26 +703,69 @@ class Runner:
         write_json(out / "sample.json", sample)
         return sample
 
-    def serving_leg(self, candidate, out, *, short=False, final=False):
-        samples = {}
-        # Start a clean server per case to avoid cross-case KV-cache bias.
-        for w in cases(self.cfg, final=final):
-            self.control.event("bench-leg", variant=candidate.name, leg=out.name, workload=w.id)
-            case = out / w.id
-            with self.server(candidate.rev, candidate.flags, case):
+    def _serving_case(self, candidate, w, out, leg, *, short, final):
+        requests = w.requests
+        if not w.mlperf and short and not self.cfg.double_check_workloads:
+            requests = min(w.requests, max(w.concurrency, self.cfg.policy.aba_requests))
+        workload_details = f"LoadGen {w.mlperf.scenario}" if w.mlperf else (
+            f"requests={requests} concurrency={w.concurrency} warmup={w.warmup}")
+        self.control.event("bench-leg", variant=candidate.name, leg=leg, workload=w.id,
+                           message=f"{candidate.name} | starting server | {workload_details}")
+        try:
+            with self.server(candidate.rev, candidate.flags, out) as instance:
+                self.service_check = lambda: self._check_service(instance)
+                self.control.event("bench-running", variant=candidate.name, leg=leg, workload=w.id,
+                                   message=f"{candidate.name} | server ready on port {self.port} | {workload_details}")
                 if w.mlperf:
-                    samples[w.id] = self.mlperf(w, case, short=short)
+                    sample = self.mlperf(w, out, short=short)
                 else:
-                    n = min(w.requests, max(w.concurrency, self.cfg.policy.aba_requests)) if short else None
-                    samples[w.id] = self.bench(w, case, requests=n)
-                if w.id == self.cfg.policy.primary:
-                    probe = self.parity(case)
-                self.monitor.barrier(self.ticket)  # Verify before tearing down process ownership.
+                    sample = self.bench(w, out, requests=requests)
+                probe = self.parity(out) if w.id == case_primary(self.cfg, final=final, short=short) else None
+                self.check()
+                self.monitor.barrier(self.ticket)
+        finally:
+            self.service_check = None
+        self.control.event("bench-done", variant=candidate.name, leg=leg, workload=w.id,
+                           message=f"{candidate.name} | completed={sample['completed']}")
+        return sample, probe
+
+    def checkpoint_measurement(self, label, path, identity, fn, *, service_retries=0, leg=None, workload=None):
+        receipt_path = path.parent / ".checkpoints" / f"{path.name}.json"
+        if receipt_path.is_file():
+            receipt = strict_json(receipt_path.read_bytes())
+            if receipt["identity"] != identity:
+                raise TuneError(f"measurement checkpoint inputs changed: {receipt_path}")
+            self.control.event("measurement-resumed", group=label, leg=leg, workload=workload)
+            return receipt["value"]
+        value, attempt = self.guarded(label, path, fn, service_retries=service_retries)
+        write_json(receipt_path, {"identity": identity, "value": value, "artifact": attempt.name})
+        return value
+
+    def serving_leg(self, candidate, out, *, short=False, final=False, group=None, workload_ids=None):
+        samples, probe = {}, None
+        label = group or f"{candidate.name}-{out.name}"
+        # Restart the server for each case. Only fully checked samples are
+        # reusable, even if the controller dies before writing its trial journal.
+        workloads = cases(self.cfg, final=final, short=short)
+        if workload_ids is not None:
+            by_id = {w.id: w for w in workloads}
+            workloads = tuple(by_id[name] for name in workload_ids)
+        for w in workloads:
+            self.control.check()
+            identity = {"commit": candidate.rev.commit, "flags": candidate.flags,
+                        "workload": w.id, "short": short, "final": final}
+            samples[w.id], case_probe = self.checkpoint_measurement(
+                f"{label}/{w.id}", out / w.id, identity,
+                lambda path: self._serving_case(candidate, w, path, out.name, short=short, final=final),
+                service_retries=2, leg=out.name, workload=w.id)
+            if case_probe is not None:
+                probe = case_probe
         return samples, probe
 
     def trace(self, candidate, w, patterns, out, *, diagnostic=False):
         out.mkdir(parents=True, exist_ok=True)
         with self.server(candidate.rev, candidate.flags, out, capture=True, diagnostic=diagnostic) as p:
+            startup = Path(strict_json((out / "endpoint.json").read_bytes())["startup_artifacts"])
             if not w.mlperf:
                 self.bench(w, out / "warmup",
                            requests=min(w.requests, max(w.concurrency, self.cfg.profile.warm_requests)))
@@ -646,11 +787,11 @@ class Runner:
             self._api("/stop_profile", {})
             expiry = time.monotonic() + self.cfg.timeouts["profile"]
             while True:
-                reports = [f for f in out.glob("capture*.nsys-rep") if f.stat().st_size > 0]
+                reports = [f for f in startup.glob("capture*.nsys-rep") if f.stat().st_size > 0]
                 if len(reports) == 1:
                     break
                 if len(reports) > 1 or p.poll() is not None or time.monotonic() >= expiry:
-                    raise TuneError(f"expected one .nsys-rep; check CUDA_PROFILER and {out / 'server.log'}")
+                    raise TuneError(f"expected one .nsys-rep; check CUDA_PROFILER and {startup / 'server.log'}")
                 self.control.wait(0.2, self.check)
         db = out / "trace.sqlite"
         self._run([self.nsys, "export", "--type=sqlite", "--output", db, reports[0]], candidate.rev.path,

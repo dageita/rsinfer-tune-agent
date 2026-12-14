@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
@@ -54,6 +55,26 @@ def git(cwd, *args, timeout=120, check=None):
     return out.decode("utf-8", errors="strict")
 
 
+def normalize_trace_marker(raw, assigned):
+    """Repair an identifier alias only where it is a suffix in replacement code."""
+    if not isinstance(raw, dict) or raw.get("kind") != "patch":
+        return raw
+    alias = raw.get("trace_marker")
+    if not isinstance(alias, str) or alias == assigned:
+        return raw
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,255}", alias):
+        return raw
+    edits = raw.get("edits")
+    if not isinstance(edits, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("new"), str) for e in edits):
+        return raw
+    pattern = re.compile(r"(?<=_)" + re.escape(alias) + r"(?![A-Za-z0-9_])")
+    rewritten = [{**e, "new": pattern.sub(assigned, e["new"])} for e in edits]
+    if rewritten == edits:
+        return raw
+    return {**raw, "trace_marker": assigned, "edits": rewritten}
+
+
 def validate_action(raw, task):
     obj(raw, "kernel candidate", ("kind", "hypothesis", "trace_marker", "edits"), ("kind", "hypothesis"))
     string(raw["hypothesis"], "hypothesis", 1600)
@@ -93,21 +114,13 @@ class Sources:
         self.active = {}
         self.trees.mkdir(exist_ok=True)
         if not (self.repo / ".git").is_dir():
-            found = git(cfg.source_repo, "rev-parse", "--verify", f"{cfg.source_commit}^{{commit}}").strip()
-            if found != cfg.source_commit:
-                raise TuneError("source_commit must name the commit itself, not a tag object")
-            # Local clone with independent objects: the original checkout/refs may
-            # be deleted or pruned while this experiment is paused.
-            # Publish the repository atomically so an interrupted clone is not
-            # mistaken for a usable object store when the campaign resumes.
-            with TemporaryDirectory(prefix=".repo-clone-", dir=root) as temp:
-                staged = Path(temp) / "repo"
-                git(root, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--quiet", "--",
-                    cfg.source_repo, staged, timeout=600, check=check)
-                if check:
-                    check()
-                staged.rename(self.repo)
-        found = git(self.repo, "rev-parse", "--verify", f"{cfg.source_commit}^{{commit}}").strip()
+            self._clone_base(cfg.source_repo, cfg.source_commit)
+        try:
+            found = git(self.repo, "rev-parse", "--verify", f"{cfg.source_commit}^{{commit}}",
+                        check=check).strip()
+        except TuneError as error:
+            raise TuneError(f"run repository {self.repo} is missing pinned commit "
+                            f"{cfg.source_commit}: {error}") from error
         if found != cfg.source_commit:
             raise TuneError("workspace object store no longer has its immutable base")
         self.pin("base", found)
@@ -118,6 +131,36 @@ class Sources:
                 if p.parent == self.trees:
                     git(self.repo, "worktree", "remove", "--force", p)
         self.base = self.checkout("base", found)
+
+    def _clone_base(self, source, commit):
+        revision = f"{commit}^{{commit}}"
+        try:
+            found = git(source, "rev-parse", "--verify", revision, check=self.check).strip()
+        except TuneError as error:
+            raise TuneError(f"source_repo {source} is missing pinned commit {commit}: {error}") from error
+        if found != commit:
+            raise TuneError("source_commit must name the commit itself, not a tag object")
+        # A shallow source can have the pinned object locally without advertising
+        # any ref that reaches it. Publish only after the private clone has the pin.
+        with TemporaryDirectory(prefix=".repo-clone-", dir=self.root) as temp:
+            staged = Path(temp) / "repo"
+            git(self.root, "clone", "--no-hardlinks", "--dissociate", "--no-checkout", "--quiet", "--",
+                source, staged, timeout=600, check=self.check)
+            ref = self.prefix + "base"
+            try:
+                git(staged, "cat-file", "-e", revision, check=self.check)
+            except TuneError:
+                gitdir = git(source, "rev-parse", "--absolute-git-dir", check=self.check).strip()
+                # The local upload process opens the submodule Git directory
+                # directly. Scope trust to that already-validated directory.
+                upload = shlex.join(["git", "-c", f"safe.directory={gitdir}", "upload-pack"])
+                git(staged, "fetch", f"--upload-pack={upload}", "--no-tags", "--update-shallow",
+                    "--quiet", "--", gitdir, f"{commit}:{ref}", timeout=600, check=self.check)
+            else:
+                git(staged, "update-ref", ref, commit, check=self.check)
+            if self.check:
+                self.check()
+            staged.rename(self.repo)
 
     def pin(self, label, commit):
         git(self.repo, "update-ref", self.prefix + label, commit)

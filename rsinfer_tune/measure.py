@@ -6,7 +6,7 @@ import statistics as stats
 from pathlib import Path
 
 from .common import TuneError, number, obj, strict_json
-from .config import METRICS, MLPERF_METRICS, cases
+from .config import METRICS, MLPERF_METRICS, case_primary, cases
 
 COUNTS = ("completed", "total_input_tokens", "total_output_tokens")
 
@@ -69,7 +69,7 @@ def _match_load(samples, w):
         raise TuneError("MLPerf Offline query count differed between legs")
 
 
-def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
+def compare_serving(blocks, cfg, *, final=False, short=False, protocol="ABBA", workload_ids=None):
     """Independent AB screens and ABA confirmations (ABBA retained for kernel/legacy callers)."""
     variants = {"AB": (False, True), "ABA": (False, True, False),
                 "ABBA": (False, True, True, False)}.get(protocol)
@@ -78,7 +78,18 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
     violations = []
     comparisons = {}
     policy = cfg.policy
-    for w in cases(cfg, final=final):
+    primary = case_primary(cfg, final=final, short=short)
+    workloads = cases(cfg, final=final, short=short)
+    if workload_ids is not None:
+        by_id = {w.id: w for w in workloads}
+        mandatory = {w.id for w in workloads if w.slo or w.id == primary or
+                     (final and w.id == getattr(cfg, "double_check_primary", None))}
+        if (not mandatory <= set(workload_ids) <= by_id.keys()
+                or len(workload_ids) != len(set(workload_ids))
+                or any(set(leg) != set(workload_ids) for block in blocks for leg in block)):
+            raise TuneError("serving evidence does not match the selected workload plan")
+        workloads = tuple(by_id[name] for name in workload_ids)
+    for w in workloads:
         runs = [[leg[w.id] for leg in block] for block in blocks]
         flat = [leg for block in runs for leg in block]
         _match_load(flat, w)
@@ -86,7 +97,7 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
             directions = {k: v for k, v in MLPERF_METRICS.items() if any(k in row for row in flat)}
         else:
             directions = METRICS
-        target = w.id == policy.primary
+        target = w.id == primary or (final and w.id == getattr(cfg, "double_check_primary", None))
         required_metrics = set(w.slo)
         if target:
             required_metrics |= {policy.objective, *policy.must_improve_pct,
@@ -106,6 +117,10 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
             worst, gain = min(min(d) for d in deltas), stats.median(gains)
             noise = max((max(_spread(*side) if len(side) == 2 else 0 for side in pair)
                          for pair in sides), default=0)
+            if protocol == "AB" and (short or final) and len(sides) > 1:
+                for side in (0, 1):
+                    repeats = [pair[side][0] for pair in sides]
+                    noise = max(noise, _spread(min(repeats), max(repeats)))
             if worst < -policy.max_regression_pct[metric]:
                 violations.append(f"{w.id}/{metric}: worst paired gain {worst:.2f}% exceeds regression limit")
             if metric in w.slo and any(direction * (b - w.slo[metric]) < 0 for _, bs in sides for b in bs):
@@ -118,7 +133,7 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
                 if noise > policy.max_noise_pct:
                     violations.append(f"{w.id}/{metric}: repeat spread {noise:.2f}% exceeds noise ceiling")
             if required is not None and (gain < required or
-                    (worst < required if protocol == "ABA" else min(gains) < 0)):
+                    (worst < required if protocol == "ABA" or short or final else min(gains) < 0)):
                 violations.append(f"{w.id}/{metric}: gain {gain:.2f}%, worst {worst:.2f}% "
                                   f"(required {required:.2f}%{' against both A legs' if protocol == 'ABA' else ''})")
             metrics[metric] = {
@@ -129,7 +144,7 @@ def compare_serving(blocks, cfg, *, final=False, protocol="ABBA"):
             }
         comparisons[w.id] = metrics
     return {"passed": not violations, "violations": violations, "workloads": comparisons,
-            "final_gate": final, "protocol": protocol}
+            "final_gate": final, "protocol": protocol, "primary_workload": primary}
 
 
 def kernel_sample(path, revision, task):

@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .common import TuneError, canonical, http, strict_json, write_json
-from .config import cases as phase_cases
+from .config import all_cases
 from .control import lease, now
 
 # Hypotheses, not hardware-validated gains or flags to blindly apply.
@@ -163,7 +163,7 @@ def sync(root, *, check=None, clock=None, fetch=None):
 def scope(cfg, signature):
     cases = [{k: getattr(w, k) for k in ("id", "role", "requests", "concurrency", "rate", "seed",
                                          "input_len", "output_len", "flush_cache", "warmup", "slo", "exact_input_len")}
-             | {"backend": w.mlperf.scenario if w.mlperf else "serving"} for w in phase_cases(cfg, final=True)]
+             | {"backend": w.mlperf.scenario if w.mlperf else "serving"} for w in all_cases(cfg)]
     source_files = [v["sha256"] for v in signature["files"].values()]
     identity = {"engine": cfg.engine, "product": cfg.gpu_product, "gpus": cfg.gpu_count,
                 "model_config_sha256": signature["model_config_sha256"],
@@ -171,7 +171,7 @@ def scope(cfg, signature):
                 "cases": cases, "primary": cfg.policy.primary, "objective": cfg.policy.objective,
                 "dataset_digests": [v["sha256"] for v in signature["datasets"].values()],
                 "benchmark": [{"id": w.id, "argv": list(w.mlperf.argv),
-                    "confirmation_argv": list(w.mlperf.confirmation_argv)} for w in phase_cases(cfg, final=True) if w.mlperf],
+                    "confirmation_argv": list(w.mlperf.confirmation_argv)} for w in all_cases(cfg) if w.mlperf],
                 "holdout": [w.id for w in cfg.final_workloads],
                 "stack": {k: v for k, v in signature["versions"].items() if k != "sgl_kernel"},
                 "driver": [d["driver_version"] for d in signature["gpus"]],
@@ -215,13 +215,14 @@ def learn(cfg, snapshot, report, delivery, root):
     if not cfg.knowledge.learn or report["status"] != "improved":
         return
     gate = report["verified_comparison"]
-    if not gate or not gate["passed"] or gate["protocol"] != "ABA" or not gate["final_gate"]:
+    if not gate or not gate["passed"] or gate["protocol"] not in ("AB", "ABA") or not gate["final_gate"]:
         raise TuneError("refusing to learn from a non-final or unverified result")
-    metrics = gate["workloads"][cfg.policy.primary]
+    primary = gate["primary_workload"]
+    metrics = gate["workloads"][primary]
     card = {"verified": True, "scope": snapshot["scope"], "gpu_product": cfg.gpu_product,
             "engine": cfg.engine, "gpu_count": cfg.gpu_count, "base_commit": report["base_commit"], "commit": report["winner_commit"],
             "trial": delivery["candidate"], "flags": delivery["flags"],
-            "gain_pct": {k: round(v["gain_pct"], 3) for k, v in metrics.items()},
+            "gain_workload": primary, "gain_pct": {k: round(v["gain_pct"], 3) for k, v in metrics.items()},
             "verified_sweeps": [{"id": r["action"]["id"], "flags": r["action"]["flags"]} for r in report["trials"]
                                 if r["kind"] == "config" and r["status"] == "promoted"],
             "kernel_hypotheses": [r["hypothesis"] for r in report["trials"]

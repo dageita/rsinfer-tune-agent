@@ -15,7 +15,7 @@ from rsinfer_tune.common import TuneError, process, strict_json
 from rsinfer_tune.config import Config, METRICS, Policy, Task, Workload
 from rsinfer_tune.measure import compare_kernel, compare_serving, kernel_sample, serving_sample
 from rsinfer_tune.profile import marker_present, proves_engagement, read_trace, shortlist
-from rsinfer_tune.source import validate_action
+from rsinfer_tune.source import Sources, git, validate_action
 from rsinfer_tune.workflow import marker_pattern
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -177,6 +177,43 @@ class Contracts(unittest.TestCase):
         self.assertFalse(re.search(marker_pattern("tune_seen"), "x_tune_seen_longer"))
         self.cfg.gpus = [0, 1, 2]
         self.assertEqual(shortlist({"fast": trace}, variant, self.cfg), [])
+
+
+class SourcePinTest(unittest.TestCase):
+    def test_imports_unadvertised_commit_from_shallow_local_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            upstream.mkdir()
+            git(upstream, "init", "-q")
+            weights = upstream / "engine.txt"
+            weights.write_text("pinned")
+            git(upstream, "add", "engine.txt")
+            author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+            git(upstream, *author, "commit", "-qm", "pin")
+            pin = git(upstream, "rev-parse", "HEAD").strip()
+            weights.write_text("branch head")
+            git(upstream, "add", "engine.txt")
+            git(upstream, *author, "commit", "-qm", "newer")
+
+            source = root / "shallow source"
+            git(root, "clone", "-q", "--depth=1", upstream.as_uri(), source)
+            git(source, "fetch", "-q", "--depth=1", "origin", pin)
+            head = git(source, "rev-parse", "HEAD").strip()
+            self.assertNotEqual(head, pin)
+            self.assertEqual(git(source, "for-each-ref", "--contains", pin).strip(), "")
+
+            run = root / "run"
+            run.mkdir()
+            cfg = SimpleNamespace(gpu_product="L20", source_repo=source, source_commit=pin)
+            sources = Sources(cfg, run)
+            try:
+                self.assertEqual(sources.base.commit, pin)
+                self.assertEqual((sources.base.path / "engine.txt").read_text(), "pinned")
+                self.assertEqual(git(source, "rev-parse", "HEAD").strip(), head)
+                self.assertEqual(git(sources.repo, "rev-parse", sources.prefix + "base").strip(), pin)
+            finally:
+                self.assertEqual(sources.close(), [])
 
 
 if __name__ == "__main__":

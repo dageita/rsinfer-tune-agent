@@ -22,7 +22,8 @@ from .control import Control, Paused, lease
 from .gpu import GPUUnavailable
 from .planner import Planner
 from .profile import read_trace
-from .runner import Runner
+from .profile_storage import prune_profiles
+from .runner import PortRangeExhausted, Runner
 from .source import Sources
 from .workflow import Campaign
 
@@ -86,6 +87,8 @@ def execute(args):
         project = vendor.project_root(origin.parent)
         config = strict_json(raw)
         cfg = Config.parse(config, base_dir=origin.parent, project=project, default_engine=default_engine)
+        if cfg.scenario_matrix is not None and not cfg.benchmark_manifest:
+            raise TuneError("prepare-scenarios must freeze scenario_matrix before run/doctor")
         if default_engine and cfg.engine != default_engine:
             raise TuneError(f"use a configuration explicitly setting engine={default_engine}")
         if gpu_args := getattr(args, "gpu_selectors", None):
@@ -121,14 +124,25 @@ def execute(args):
             runner = Runner(cfg, project, root, control)
         sources = None
         try:
+            if cfg.profile.retention_days and args.mode != "doctor":
+                try:
+                    pruned = prune_profiles(cfg.output_dir, cfg.profile.retention_days, apply=True)
+                except (TuneError, OSError) as error:
+                    control.event("profile-prune-failed", message=str(error))
+                else:
+                    if pruned["files"]:
+                        control.event("profiles-pruned", files=pruned["files"], bytes=pruned["bytes"],
+                                      message=f"removed {pruned['files']} expired raw profile files")
             if smoke and cfg.engine != "rsinfer":
                 raise TuneError("doctor --smoke is only available for RSInfer")
             for task in cfg.tasks:
                 if task.manual_actions and not cfg.profile.enabled:
                     raise TuneError("manual kernel candidates also require serving profile engagement")
             can_patch = args.mode != "doctor" and cfg.llm.allow_patches
-            if can_patch and (not args.allow_model_code or not cfg.tasks or not cfg.profile.enabled):
-                raise TuneError("model source edits need --allow-model-code, tasks and enabled profiling")
+            discovery = cfg.engine == "rsinfer" and bool(cfg.policy.optimization_goal)
+            if can_patch and (not args.allow_model_code or not (cfg.tasks or discovery) or not cfg.profile.enabled):
+                raise TuneError("model source edits need --allow-model-code, tasks or an RSInfer optimization goal, "
+                                "and enabled profiling")
             if can_patch and (os.getuid() == 0 or os.geteuid() == 0):
                 if not getattr(args, "allow_root_model_code", False):
                     raise TuneError("model-generated GPU code is blocked as root; use a non-root user or pass "
@@ -136,8 +150,14 @@ def execute(args):
                 control.event("root-model-code-authorized", message=(
                     "WARNING: model-generated code may run with root privileges; "
                     "--allow-root-model-code authorizes this but does not sandbox the code"))
+            if cfg.benchmark_manifest:
+                from .scenarios import verify_workload_plan
+
+                verify_workload_plan(cfg)
             if cfg.llm.required:
-                proof = Planner(cfg.llm, check=control.check).probe()
+                proof = Planner(cfg.llm, check=control.check,
+                                trace_dir=root / "model-dialogues" / control.session, event=control.event,
+                                retry_transport=args.mode != "doctor").probe()
                 write_json(root / "model_check.json", proof)
                 control.event("model-ready", message="external model API admitted before reserving GPU")
             pinned = ()
@@ -168,7 +188,7 @@ def execute(args):
                         errors = sources.close()
                         if errors:
                             write_json(root / "cleanup_errors.json", errors)
-        except (KeyboardInterrupt, GPUUnavailable) as exc:
+        except (KeyboardInterrupt, GPUUnavailable, PortRangeExhausted) as exc:
             control.event("paused", state="paused", message=str(exc) or "interrupted")
             if args.mode != "doctor":
                 module = "rsinfer_tune" if cfg.engine == "rsinfer" else "sglang_tune"
@@ -178,6 +198,82 @@ def execute(args):
             control.event("failed", state="failed", message=str(exc))
             write_json(root / "failed.json", {"error": str(exc)})
             raise
+
+
+
+def continuation_config(root, output):
+    """Build a new campaign template based on the delivered winner."""
+    from .config import all_cases
+    from .scenarios import SCENARIOS, relocate_template
+    from .source import git
+
+    root = root.resolve()
+    status = strict_json((root / "status.json").read_bytes())
+    if status.get("state") != "completed":
+        raise TuneError("continue-config requires a completed run")
+    winner = strict_json((root / "delivery" / "winner.json").read_bytes())
+    meta = strict_json((root / "run_meta.json").read_bytes())
+    snapshot = (root / "input_config.json").read_bytes()
+    if hashlib.sha256(snapshot).hexdigest() != meta["config_sha256"]:
+        raise TuneError("input_config.json does not match the run metadata")
+    raw = strict_json(snapshot)
+    if (matrix := raw.get("scenario_matrix")) is not None:
+        # Older compact snapshots assigned concurrency positions by phase.
+        points = list(dict.fromkeys(matrix["concurrencies"]))
+        counts = matrix["requests"]
+        if type(counts) is int:
+            counts = [counts, 2 * counts]
+        raw["scenario_matrix"] = {**matrix, "concurrencies": points,
+                                  "requests": [max(n, max(points)) for n in counts[:2]]}
+    cfg = Config.parse(raw, base_dir=meta["config_directory"], pinned_commit=meta["source_commit"])
+    if cfg.engine != "rsinfer" or not cfg.benchmark_manifest:
+        raise TuneError("continue-config requires a prepared RSInfer scenario run")
+    if winner.get("base_commit") != cfg.source_commit:
+        raise TuneError("delivery commit does not match the recorded baseline")
+
+    commit = winner["winner_commit"]
+    try:
+        git(cfg.source_repo, "cat-file", "-e", f"{commit}^{{commit}}")
+        source = cfg.source_repo
+    except TuneError:
+        source = root / "repo"
+        git(source, "cat-file", "-e", f"{commit}^{{commit}}")
+    raw = relocate_template(raw, cfg)
+    raw.update(source_repo=str(source), source_commit=commit, flags=winner["flags"])
+    if not cfg.scenario_matrix:
+        known = {row[0] for row in SCENARIOS}
+        recorded_cases = all_cases(cfg)
+        names = [w.id.removeprefix("holdout-").removeprefix("check-").rsplit("-c", 1)[0]
+                 for w in recorded_cases]
+        if not set(names) <= known:
+            raise TuneError("cannot derive a compact scenario list from this run")
+        screen = cfg.workload(cfg.policy.primary)
+        confirmed = cfg.double_check_workloads
+        check = (cfg.workload(cfg.double_check_primary) if confirmed else screen)
+        points = list(dict.fromkeys(w.concurrency for w in recorded_cases))
+        check_count = check.requests if confirmed else min(
+            screen.requests, max(screen.concurrency, cfg.policy.aba_requests))
+        counts = [screen.requests, check_count]
+        raw["scenario_matrix"] = {
+            "scenarios": list(dict.fromkeys(names)),
+            "concurrencies": points,
+            "requests": [max(count, max(points)) for count in counts],
+        }
+    for key in ("workloads", "double_check_workloads", "double_check_primary", "final_workloads",
+                "benchmark_manifest"):
+        raw.pop(key, None)
+    raw.get("policy", {}).pop("primary", None)
+    raw.get("profile", {}).pop("workloads", None)
+    raw["sweeps"] = {key: flags for key, flags in raw.get("sweeps", {}).items()
+                     if any(raw["flags"].get(k) != v for k, v in flags.items())}
+    output = output.resolve()
+    Config.parse(raw, base_dir=output.parent)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False, indent=2, allow_nan=False)
+        f.write("\n")
+    return {"config": str(output), "base_commit": commit, "candidate": winner["candidate"],
+            "scenario_matrix": raw["scenario_matrix"]}
 
 
 def is_active(root):
@@ -259,15 +355,23 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     prepare.add_argument("config", type=Path)
     prepare.add_argument("--dataset", type=Path, required=True, help="local ShareGPT JSON")
     prepare.add_argument("--out", type=Path, required=True, help="new directory for campaign.json and prepared inputs")
-    prepare.add_argument("--search-concurrency", type=int, default=10)
+    prepare.add_argument("--search-concurrency", type=int, help="legacy search concurrency (default: 10)")
     sweep = prepare.add_mutually_exclusive_group()
-    sweep.add_argument("--final-concurrencies", help="comma-separated points from the script (default: 20)")
-    sweep.add_argument("--full-sweep", action="store_true", help="opt into all 102 final scenario points")
+    sweep.add_argument("--double-check-concurrencies", "--final-concurrencies",
+                       help="legacy comma-separated double-check points from the script (default: 20)")
+    sweep.add_argument("--full-sweep", action="store_true", help="opt into all 102 double-check scenario points")
+    follow = modes.add_parser("continue-config", help="seed a new scenario template from a completed run")
+    follow.add_argument("run_dir", type=Path)
+    follow.add_argument("--out", type=Path, required=True, help="new JSON template")
     model = modes.add_parser("model-check", help="check external model API/strict JSON without using GPU")
     model.add_argument("config", type=Path)
     status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--watch", action="store_true")
+    prune = modes.add_parser("prune-profiles", help="preview or delete expired raw traces from completed runs")
+    prune.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    prune.add_argument("--older-than-days", type=int, default=14)
+    prune.add_argument("--apply", action="store_true", help="delete the listed files")
     stop = modes.add_parser("stop", help="request cooperative stop, retaining a resumable checkpoint")
     stop.add_argument("run_dir", type=Path)
     kb = modes.add_parser("knowledge", help="refresh public repository metadata; never executes community code")
@@ -299,13 +403,20 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
             show_status(args.run_dir.resolve(), args.watch, args.stop_event)
         elif args.mode == "stop":
             request_stop(args.run_dir.resolve())
+        elif args.mode == "prune-profiles":
+            result = prune_profiles(args.runs_dir.resolve(), args.older_than_days, apply=args.apply)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         elif args.mode == "analyze-trace":
             print(json.dumps(read_trace(args.sqlite, top=args.top), indent=2, ensure_ascii=False))
         elif args.mode == "prepare-scenarios":
             from .scenarios import SCRIPT_CONCURRENCIES, prepare
-            cs = SCRIPT_CONCURRENCIES if args.full_sweep else tuple(int(s) for s in (args.final_concurrencies or "20").split(","))
+            cs = SCRIPT_CONCURRENCIES if args.full_sweep else None
+            if args.double_check_concurrencies is not None:
+                cs = tuple(int(s) for s in args.double_check_concurrencies.split(","))
             print(json.dumps(prepare(args.config, args.dataset, args.out, args.search_concurrency, cs, check=check),
                              indent=2, ensure_ascii=False))
+        elif args.mode == "continue-config":
+            print(json.dumps(continuation_config(args.run_dir, args.out), indent=2, ensure_ascii=False))
         elif args.mode == "model-check":
             cfg = Config.load(args.config, default_engine=default_engine)
             print(json.dumps(Planner(cfg.llm, check=check).probe(), indent=2, ensure_ascii=False))

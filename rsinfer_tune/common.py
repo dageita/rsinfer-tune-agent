@@ -17,6 +17,12 @@ class TuneError(RuntimeError):
     """A failed contract, command, or measurement."""
 
 
+class HTTPFailure(TuneError):
+    def __init__(self, message, *, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
@@ -216,7 +222,7 @@ def http(url, *, body=None, headers=None, timeout=10, local=False, limit=2_000_0
             check()
             remaining = until - time.monotonic()
             if remaining <= 0:
-                raise TuneError("HTTP wall timeout")
+                raise HTTPFailure("HTTP wall timeout", retryable=True)
             try:
                 ok, result = queue.get(timeout=min(0.15, remaining))
             except Empty:
@@ -236,6 +242,7 @@ def http(url, *, body=None, headers=None, timeout=10, local=False, limit=2_000_0
             return data
     except urllib.error.HTTPError as exc:
         exc.close()
-        raise TuneError(f"HTTP {exc.code} at {req.host}{req.selector}") from exc
+        raise HTTPFailure(f"HTTP {exc.code} at {req.host}{req.selector}",
+                          retryable=exc.code in (408, 425, 429) or 500 <= exc.code <= 599) from exc
     except (OSError, urllib.error.URLError) as exc:
-        raise TuneError(f"request failed at {req.host}{req.selector}: {exc}") from exc
+        raise HTTPFailure(f"request failed at {req.host}{req.selector}: {exc}", retryable=True) from exc

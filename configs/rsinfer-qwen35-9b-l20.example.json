@@ -1,6 +1,6 @@
 {
   "engine": "rsinfer",
-  "source_commit": "pinned",
+  "source_commit": "f4227d713cebedd4a58822e07836e9708210d9ca",
   "python": "/src/rsinfer-tune-agent/third_party/RSInfer/.venv/bin/python",
   "model_path": "/models/Qwen3.5-9B",
   "gpu_product": "L20",
@@ -16,16 +16,13 @@
     "live_probe": true
   },
   "flags": {
-    "sched.overlap": false,
+    "sched.overlap": true,
     "sched.token_budget": 2048,
     "sched.max_batch": 16,
     "alloc.radix_cache": true,
     "plan.graph_buckets": []
   },
   "sweeps": {
-    "overlap": {
-      "sched.overlap": true
-    },
     "prefill_budget_4096": {
       "sched.token_budget": 4096
     },
@@ -48,47 +45,25 @@
       ]
     }
   },
-  "workloads": [
-    {
-      "id": "qa-c10",
-      "role": "mixed",
-      "input_len": 128,
-      "output_len": 256,
-      "requests": 100,
-      "concurrency": 10,
-      "rate": 20,
-      "seed": 20010,
-      "warmup": 8,
-      "exact_input_len": true,
-      "prompts_path": "prompts/search-128.json"
-    },
-    {
-      "id": "text-generation-c10",
-      "role": "decode",
-      "input_len": 128,
-      "output_len": 1024,
-      "requests": 100,
-      "concurrency": 10,
-      "rate": 20,
-      "seed": 21010,
-      "warmup": 8,
-      "exact_input_len": true,
-      "prompts_path": "prompts/search-128.json"
-    },
-    {
-      "id": "summarization-c10",
-      "role": "prefill",
-      "input_len": 1024,
-      "output_len": 256,
-      "requests": 100,
-      "concurrency": 10,
-      "rate": 20,
-      "seed": 23010,
-      "warmup": 8,
-      "exact_input_len": true,
-      "prompts_path": "prompts/search-1024.json"
-    }
-  ],
+  "scenario_matrix": {
+    "scenarios": [
+      "qa",
+      "text-generation",
+      "summarization",
+      "translation",
+      "document",
+      "longcontext"
+    ],
+    "concurrencies": [
+      6,
+      40,
+      80
+    ],
+    "requests": [
+      80,
+      80
+    ]
+  },
   "parity_prompts": [
     "Explain why matrix multiplication benefits from tiling.",
     "请用一句话解释连续批处理。",
@@ -96,7 +71,7 @@
   ],
   "parity_tokens": 16,
   "policy": {
-    "primary": "text-generation-c10",
+    "optimization_goal": "Improve Qwen3.5-9B output throughput on NVIDIA L20 across the frozen scenario matrix while staying within the configured TTFT, TPOT and tail latency limits.",
     "objective": "output_throughput",
     "min_gain_pct": 2,
     "max_regression_pct": {
@@ -104,26 +79,22 @@
       "p99_tpot_ms": 8,
       "p99_e2e_latency_ms": 10
     },
-    "aba_requests": 64,
     "max_noise_pct": 8,
     "blocks": 1,
     "final_blocks": 2,
-    "max_trials": 7,
-    "config_trials": 4,
-    "patience": 4,
+    "max_trials": 100,
+    "config_trials": 10,
+    "patience": 10,
     "adaptive_config": true
   },
   "profile": {
     "enabled": true,
-    "workloads": [
-      "text-generation-c10",
-      "summarization-c10"
-    ],
     "requests": 24,
     "warm_requests": 16,
     "min_share_pct": 2,
     "min_headroom_pct": 0.5,
-    "min_calls": 8
+    "min_calls": 8,
+    "retention_days": 1
   },
   "tasks": [
     {
@@ -133,7 +104,7 @@
       "files": [
         "engine/kernels/triton/fla/fused_recurrent.py"
       ],
-      "shape_spec": "qwen35-9b-gdn-shapes.json",
+      "shape_spec": "/src/rsinfer-tune-agent/configs/qwen35-9b-gdn-shapes.json",
       "shapes": {
         "single": 1,
         "batch8": 2,
@@ -153,7 +124,7 @@
       "min_gain_pct": 3,
       "max_shape_regression_pct": 5,
       "expected_speedup": 1.25,
-      "max_attempts": 3
+      "max_attempts": 5
     },
     {
       "id": "flashinfer-kv-index",
@@ -163,7 +134,7 @@
         "engine/kernels/triton/kv_indices.py",
         "engine/kernels/triton/ops.py"
       ],
-      "shape_spec": "rsinfer-kv-shapes.json",
+      "shape_spec": "/src/rsinfer-tune-agent/configs/rsinfer-kv-shapes.json",
       "shapes": {
         "short": 1,
         "mixed": 2,
@@ -180,21 +151,33 @@
         "mixed"
       ],
       "manual_actions": [
-        "actions/rsinfer-kv-indices-tile256.json"
+        "/src/rsinfer-tune-agent/configs/actions/rsinfer-kv-indices-tile256.json"
       ],
       "min_gain_pct": 3
     }
   ],
   "llm": {
-    "provider": "off"
+    "phase_guidance": true,
+    "provider": "openai_compatible",
+    "base_url": "http://aio-ici.lenovo.com/v1",
+    "allow_insecure_http": true,
+    "model": "deepseek-v41-lws",
+    "key_env": "TUNE_LLM_API_KEY",
+    "required": true,
+    "max_calls": 1000,
+    "allow_patches": true,
+    "skills": [
+      "measured-iteration",
+      "gpu-bottlenecks",
+      "serving-impact"
+    ]
   },
   "knowledge": {
-    "directory": "../runs/knowledge",
+    "directory": "/src/rsinfer-tune-agent/runs/knowledge",
     "refresh_on_run": false,
     "learn": true
   },
-  "output_dir": "../runs",
-  "benchmark_manifest": "../local-bench/qwen35-9b-l20/prepare-scenarios-first.json",
+  "output_dir": "/src/rsinfer-tune-agent/runs",
   "timeouts": {
     "startup": 900,
     "shutdown": 120,
@@ -202,5 +185,8 @@
     "http": 300,
     "profile": 600,
     "kernel": 600
-  }
+  },
+  "source_repo": "/src/rsinfer-tune-agent/third_party/RSInfer",
+  "lock_dir": "/tmp/sglang-tune-locks",
+  "benchmark_manifest": "scenario_manifest.json"
 }

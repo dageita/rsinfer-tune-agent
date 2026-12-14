@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -119,7 +120,10 @@ class GPUSelection(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.config = self.root / "campaign.json"
         data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
-        data.update(source_commit="a" * 40, output_dir="runs", gpus=[0], tasks=[])
+        data.pop("scenario_matrix")
+        data.pop("benchmark_manifest", None)
+        data["workloads"] = [{"id": "probe", "requests": 4, "concurrency": 1, "output_len": 4}]
+        data.update(source_commit="a" * 40, output_dir="runs", gpus=[0], tasks=[], llm={"provider": "off"})
         write_json(self.config, data)
 
     def test_invalid_gpu_options_fail_before_starting_a_run(self):
@@ -200,6 +204,10 @@ class RootModelCode(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         self.config = self.root / "campaign.json"
         self.data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
+        self.data.pop("scenario_matrix")
+        self.data.pop("benchmark_manifest", None)
+        self.data["policy"].pop("optimization_goal", None)
+        self.data["workloads"] = [{"id": "probe", "requests": 4, "concurrency": 1, "output_len": 4}]
         self.data.update(source_commit="a" * 40, output_dir="runs", llm={
             "provider": "openai_compatible", "model": "fixture", "base_url": "https://model.example.invalid/v1",
             "key_env": "", "required": True, "allow_patches": True,
@@ -233,7 +241,7 @@ class RootModelCode(unittest.TestCase):
             with self.subTest(options=options, tasks=len(data["tasks"]), profile=data["profile"]["enabled"]):
                 write_json(self.config, data)
                 err = self.invoke("run", self.config, "--allow-root-model-code", *options)
-                self.assertIn("model source edits need --allow-model-code, tasks and enabled profiling", err)
+                self.assertIn("model source edits need --allow-model-code, tasks or an RSInfer optimization goal", err)
         self.probe.assert_not_called()
         self.reserve.assert_not_called()
 
@@ -333,34 +341,51 @@ esac
         shutil.copyfile(FIXTURES / "rsinfer_nsys.py", profiler)
         for tool in (old_smi, profiler):
             tool.chmod(0o755)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        occupied = socket.socket()
+        self.addCleanup(occupied.close)
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        port = occupied.getsockname()[1]
         config = root / "config.json"
-        search, holdout = root / "search.json", root / "holdout.json"
-        for label, path in (("search", search), ("holdout", holdout)):
+        search, confirmation = root / "search.json", root / "confirmation.json"
+        for label, path in (("search", search), ("confirmation", confirmation)):
             path.write_text(json.dumps([f"{label} sample {i}" for i in range(8)]))
         config.write_text(json.dumps({
             "engine": "rsinfer", "source_repo": str(repo), "source_commit": sha, "gpu_product": "L20",
             "gpu_count": 1, "gpus": [7], "python": sys.executable, "model_path": str(model), "port": port,
             "flags": {"sched.overlap": False}, "sweeps": {"enable_overlap": {"sched.overlap": True}},
-            "policy": {"max_trials": 1, "final_blocks": 1, "min_gain_pct": 10, "max_noise_pct": 60},
+            # Synthetic sub-millisecond TTFT is dominated by HTTP scheduling noise.
+            "policy": {"max_trials": 1, "final_blocks": 2, "min_gain_pct": 10, "max_noise_pct": 60,
+                       "max_regression_pct": {"mean_ttft_ms": 100, "p99_ttft_ms": 100}},
             "profile": {"enabled": True, "requests": 3, "warm_requests": 2},
             "parity_tokens": 4, "parity_prompts": ["stable prompt"],
             "workloads": [{"id":"probe","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 3,"warmup": 1,
                            "prompts_path": str(search), "exact_input_len": True}],
-            "final_workloads": [{"id":"holdout","requests": 4,"concurrency": 1,"output_len": 4,"input_len": 3,
-                                 "warmup": 1, "prompts_path": str(holdout), "exact_input_len": True}],
+            "double_check_workloads": [{"id":"check-probe","requests": 5,"concurrency": 1,"output_len": 4,"input_len": 3,
+                                        "warmup": 1, "prompts_path": str(confirmation), "exact_input_len": True}],
+            "double_check_primary": "check-probe",
             "gpu_watch": {"poll_s":0.1,"clean_polls":1,"wait_timeout_s":4},
             "timeouts": {"startup":6,"shutdown":7,"http":4,"doctor":6,"bench":6,"profile":5,"mutation":8},
             "output_dir":str(root/"runs"),"lock_dir":str(root/"locks"),
         }))
+        killed = []
+        bench = RSInferRunner.bench
+
+        def bench_with_interruption(runner, workload, out, **kwargs):
+            if "ab" in out.parts and out.parent.name == "b1" and not killed:
+                launcher = runner.session.launcher
+                os.kill(launcher.pid, signal.SIGKILL)
+                launcher.wait(timeout=5)
+                killed.append(launcher.pid)
+            return bench(runner, workload, out, **kwargs)
+
         env = dict(os.environ, PATH=str(tool_bin) + os.pathsep + os.environ["PATH"])
         env.pop("CUDA_VISIBLE_DEVICES", None)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
                 mock.patch.object(RSInferRunner, "import_probe", 'print("{\\"stub\\":true}")'), \
                 mock.patch.object(RSInferRunner, "cuda_ordinal_probe",
                                   'import os, sys; assert os.environ["CUDA_VISIBLE_DEVICES"] == "1" and sys.argv[1] == "GPU-21ab"'), \
+                mock.patch.object(RSInferRunner, "bench", bench_with_interruption), \
                 mock.patch.object(RSInferRunner, "_is_owned_worker", return_value=True), \
                 mock.patch("rsinfer_tune.rsinfer_backend.UNIT_PROBE", 'print("fixture no tasks")'), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
@@ -378,28 +403,52 @@ esac
         report = json.loads((directory/"report.json").read_text())
         self.assertEqual(report["status"], "improved", report)
         self.assertEqual(report["engine"], "rsinfer")
-        self.assertEqual(report["holdout_workloads"], ["holdout"])
-        self.assertTrue((directory / "final/block-01/b1/holdout/sample.json").is_file())
-        self.assertFalse((directory / "trials/t001-config/ab/block-01/b1/holdout").exists())
-        self.assertFalse((directory / "profiles/baseline/holdout").exists())
+        self.assertNotIn("holdout_workloads", report)
+        self.assertEqual(report["double_check_workloads"], ["check-probe"])
+        self.assertEqual(set(report["verified_comparison"]["workloads"]), {"check-probe"})
+        self.assertEqual(report["verified_comparison"]["protocol"], "AB")
+        self.assertFalse(list((directory / "final").glob("block-*/a2")))
+        self.assertFalse((directory / "final/block-01").exists())
+        self.assertTrue((directory / "final/block-02/b1/check-probe/sample.json").is_file())
         candidate, = report["trials"]
+        self.assertEqual(report["verified_comparison"]["reused_double_check"],
+                         {"artifact": candidate["aba"], "blocks": 1})
+        self.assertFalse((directory / candidate["ab"] / "block-01/b1/check-probe").exists())
+        self.assertFalse((directory / candidate["double_check"] / "block-01/a2").exists())
+        self.assertFalse((directory / candidate["aba"] / "block-01/b1/probe").exists())
+        check_sample = json.loads((directory / candidate["aba"] / "block-01/b1/check-probe/sample.json").read_text())
+        self.assertEqual(check_sample["completed"], 5)
+        card_path = root / "runs/knowledge/branches/L20" / (directory.name + ".json")
+        self.assertEqual(json.loads(card_path.read_text())["gain_workload"], "check-probe")
         self.assertEqual(candidate["live_probe"]["status"], "verified")
         self.assertEqual(candidate["live_probe"]["base_identity"], candidate["live_probe"]["restored_identity"])
         self.assertNotEqual(candidate["live_probe"]["candidate_identity"], candidate["live_probe"]["base_identity"])
-        leg = json.loads((directory/"trials/t001-config/ab/block-01/b1/probe/sample.json").read_text())
+        block = directory / "trials/t001-config/ab/block-01"
+        self.assertEqual(len(killed), 1)
+        self.assertTrue((block / "a1/.checkpoints/probe.json").is_file())
+        self.assertFalse((block / "a1/probe-retry-0002").exists())
+        self.assertEqual(json.loads((block / "b1/probe/evidence.json").read_text())["state"], "interrupted")
+        leg = json.loads((block / "b1/probe-retry-0002/sample.json").read_text())
         self.assertEqual(leg["backend"], "rsinfer")
         self.assertIn("engine_identity", leg)
         self.assertEqual(leg["total_input_tokens"], 12)
         self.assertRegex(leg["workload_sha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual((directory/"trials/t001-config/ab/block-01/b1/probe/rsinfer-run/stop-timeout.txt").read_text(), "7")
+        self.assertEqual((block / "b1/probe-retry-0002/rsinfer-run/stop-timeout.txt").read_text(), "7")
         for stage in ("baseline", "after-t001-config"):
             trace_dir = directory / "profiles" / stage / "probe"
-            self.assertTrue((trace_dir / "trace.sqlite").is_file())
+            self.assertTrue((trace_dir / "trace.json").is_file())
+            self.assertFalse((trace_dir / "trace.sqlite").exists())
+            self.assertEqual(bool(list(trace_dir.glob("capture*.nsys-rep"))), stage == "after-t001-config")
             self.assertTrue((trace_dir / "rsinfer-run/stopped").is_file())
         subprocess.run(["bash", "-n", directory / "delivery/launch.sh"], check=True)
         self.assertEqual(git(repo,"rev-parse","HEAD").strip(), sha)
         self.assertTrue(list((directory/"repo").glob(".git")))
         self.assertFalse(list((directory/"trees").glob("*")))
+        endpoint = json.loads((directory / "baseline/probe/endpoint.json").read_text())
+        self.assertLess(port, endpoint["port"])
+        self.assertLessEqual(endpoint["port"], port + 20)
+        self.assertEqual(occupied.getsockname()[1], port)
+        occupied.close()
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex(("127.0.0.1",port)),0)
 

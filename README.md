@@ -7,7 +7,7 @@
   → 冷起基线 + warm Nsight Systems → Top-N / Unit 权重 / Amdahl 方向
   → 系统参数试验 → 候选 Unit 的多 shape 正确性、GPU 计时和 dispatch
   → RSInfer 私有实例：check → dry-run → apply → parity → reverse apply
-  → clean A/B → independent A–B–A → candidate_pool
+  → clean A/B → independent A–B → candidate_pool
        └─ 无收益：A/B 诊断 trace → 反馈下一轮 → 每轮重采 incumbent hotspots
   → 完整负载复验原始基线 → 交付补丁与配置，或返回原版
 ```
@@ -19,7 +19,7 @@
 用 [专项配置](configs/rsinfer-qwen35-9b-l20.example.json) 和
 [实验手册](docs/qwen35-9b-l20-experiment.md) 将 `test-inference-scenario.sh` 的六场景迁移到
 RSInfer 原生 serving。先用 `prepare-scenarios` 冻结 ShareGPT 精确 token 长度负载；
-搜索阶段关注少量代表点，最终验证再加入独立留出矩阵。可用 `model-check` 提前验证外部模型 API，
+search 粗筛和 double-check 验证使用同一组场景和并发，各自使用独立的 ShareGPT 样本。可用 `model-check` 提前验证外部模型 API，
 不需要 Claude Code 或 GPU。真实 CUDA 性能须在目标 L20 实测。
 
 ## 1. 上手：准备上游、模型和环境
@@ -61,13 +61,13 @@ python3 -m rsinfer_tune stop /path/to/run-dir
 python3 -m rsinfer_tune resume /path/to/run-dir
 ```
 
-`status.json`、`gpu_status.json` 和 `events.jsonl` 实时记录阶段、bench 腿和 GPU 等待。发现外部占卡（或驱动进程表暂不可验证）则终止**本轮自己的工具/引擎**、标记整组测量 discarded、等待连续 clean polls 后从该组第一腿重测；不会杀外部进程。可用 `gpu_watch` 设置频率、清洁窗口、等待/重试上限。短于采样间隔的干扰仍可能漏掉，要求调度层独占和可识别 NVIDIA PID 的命名空间。Ctrl-C/SIGTERM/stop 保留已完成子组；未完成的组重新测。恢复使用原始 pin 的独立 Git 对象库，即使上游工作区已更新，也不自动转移既有 checkpoint。
+`status.json`、`gpu_status.json` 和 `events.jsonl` 记录阶段、bench 腿、GPU 等待和已复用的测量。外部进程占卡时，agent 停止本轮服务，作废正在测的单项，等待连续干净的 GPU 采样后重测该项。Serving 基线、AB 和 double-check 以及最终验收以每条腿上的单个 workload 为断点，kernel ABBA 以每条腿为断点。已验证单项的结果保存在各腿的 `.checkpoints/` 中。服务进程意外退出时最多自动重试两次，超过后暂停。Ctrl-C、SIGTERM 或 `stop` 后，可用上面的 `resume` 命令继续原运行目录并沿用原 GPU 和源码 pin。
 
 ## 2. 测量与晋升
 
 - **Serving**：客户端直接使用 RSInfer `/v1/completions`。接受带预期 identity header/终态、真实 token usage、固定生成长度的完整 SSE；没有结束包、出现跨 identity 响应或请求数减少就拒绝。可用固定 seed 合成文本（`input_len` 是目标词数，不是输入 token 数）或 `prompts_path` 的 JSON 字符串数组。对比还核对有序 prompt 与每条请求 token 数的指纹，避免仅靠总数判定等价。记录吞吐、mean/P99 TTFT、mean/P99 TPOT 与 P99 E2E。TTFT/TPOT 从 streaming 事件观察，非内部 kernel 指标。
 - **MLPerf**：RSInfer 版内置 LoadGen SUT 适配或可信外部 harness；`Server` / `Offline` 的 `PerformanceOnly` CPU 客户端。正式测量只读同设置、无错误的 VALID 原生 summary/detail；profile 抓取可以保存 INVALID 噪声/耗时证据，但不计收益。MLPerf Server 可重点看 TTFT/TPOT，Offline 可看 samples/tokens/s。用自己的 prompts、到达率、长短复试与 SLO；示例不是官方提交、准确率或合规认证。
-- **A/B → ABA**：A/B 通过才进入独立 ABA；B 必须分别超出两个 A 的阈值，同时通过 SLO、负载等价、parity 和波动守门。最终按 `final_blocks` 用完整负载与原始 baseline 复测，不达标就回原版。不要用太少请求推断 P99。RSInfer parity 比较 greedy **text、usage 和结束原因**，不宣称 token-id 同一（现有 HTTP API 不返回 token ids）；算子数值合同独立执行。
+- **Search AB / double-check AB**：粗筛通过后用独立负载做 double-check，每块各测一次 A 和 B，同时通过 SLO、负载等价、parity 和波动守门。最终按 `final_blocks` 用完整负载与原始 baseline 复测，不达标就回原版。不要用太少请求推断 P99。RSInfer parity 比较 greedy **text、usage 和结束原因**，不宣称 token-id 同一（现有 HTTP API 不返回 token ids）；算子数值合同独立执行。
 - **热变更与冷基准**：开启 `rsinfer.live_probe` 时，用私有引擎静态检查并预览 action ladder；只有不涉及进程/框架重启、控制面替换、拓扑或显式状态操作的计划进入 live apply。要求新 identity 收据、live parity、反向 apply 恢复原 identity 与 parity。不能安全热改时留下 `cold-only` 原因，仍可在干净实例继续验证。热变更数据永不晋升，冷测前后检查 identity 与进程 roster。
 
 ## 3. 算子探索和诊断
@@ -76,7 +76,7 @@ python3 -m rsinfer_tune resume /path/to/run-dir
 
 每个 RSInfer task 指定 `unit`、`kernel_regex`、`files`、`shapes` 和可信 evaluator。只修改声明的 `engine/kernels/**` tracked 文件；Worker Logic Unit 归属由该 pin 的 `unit.toml` 验证。不能改 framework、frontend、harness、model 权重或验收阈值。附带实际 `kernels.triton` 的 **attn.kv_indices@1** 方向，含 ragged/stride/边界 oracle、微基准、NCU、256 tile 假设与实际符号命中。它是可评估候选而非已知提速，可能不命中或被否决。
 
-可继续配置 `llm.provider=openai_compatible` / `anthropic`，直连模型 API，不调用 Claude Code。排序和受限修改只在可用证据之上工作；`--allow-model-code` 和配置 `allow_patches: true` 同时开启才执行生成补丁。默认拒绝 root 执行模型补丁；必须以 root 在隔离、可丢弃的 GPU 容器内运行时，`run` 和 `resume` 要另外传 `--allow-root-model-code`。这只是授权，不检查容器是否安全，也不是沙箱。优先使用非 root，隔离文件、凭据和网络，不使用特权容器或挂载宿主机 Docker socket。已有 AKA 输出可在人工审查后转换为 `manual_actions` 并走相同正确性、dispatch、Identity 和 ABA 门禁；不默认调用远程研究代理。
+可继续配置 `llm.provider=openai_compatible` / `anthropic`，直连模型 API，不调用 Claude Code。排序和受限修改只在可用证据之上工作；`--allow-model-code` 和配置 `allow_patches: true` 同时开启才执行生成补丁。默认拒绝 root 执行模型补丁；必须以 root 在隔离、可丢弃的 GPU 容器内运行时，`run` 和 `resume` 要另外传 `--allow-root-model-code`。这只是授权，不检查容器是否安全，也不是沙箱。优先使用非 root，隔离文件、凭据和网络，不使用特权容器或挂载宿主机 Docker socket。已有 AKA 输出可在人工审查后转换为 `manual_actions` 并走相同正确性、dispatch、Identity 和 AB 门禁；不默认调用远程研究代理。
 
 模型 API 默认要求 HTTPS（回环地址可用 HTTP）。若受信任的网关只提供 HTTP，在同一个 `llm` 对象里填实际的 `http://…` API 前缀并显式设置 `"allow_insecure_http": true`。这不会加密 API Key 或模型请求；不要在公网开启，仍须用环境变量注入 Key。
 
@@ -101,7 +101,7 @@ python3 -m rsinfer_tune knowledge sync runs/knowledge
 python3 -m rsinfer_tune knowledge watch runs/knowledge  # 常驻：按 Asia/Shanghai 日期增量查
 ```
 
-可设 `knowledge.refresh_on_run: true` 让长任务后台刷新；默认离线。公共源包括 RSInfer、社区库和 Atrex GPU Wiki，保留 revision/来源但只作为未验证提案线索。run 固定知识库快照，只沉淀完整最终 ABA 通过的结果。
+可设 `knowledge.refresh_on_run: true` 让长任务后台刷新；默认离线。公共源包括 RSInfer、社区库和 Atrex GPU Wiki，保留 revision/来源但只作为未验证提案线索。run 固定知识库快照，只沉淀完整最终 AB 通过的结果。
 
 关键产物：`checkpoint.json`、`repo/`、`profiles/`、`trials/`（含 `live/`、`ab/`、独立 `serving/`）、`candidate_pool/`、`report.json` / `report.md`。用新 checkout 切到 `base_commit`，若有 `winner.patch` 则 `git apply --index`，然后以 `delivery/launch.sh /path/to/checkout /path/to/empty-runtime-dir` 复验原 GPU 分配。脚本检查源码树和 CUDA ordinals，不部署生产。
 
@@ -114,3 +114,141 @@ python3 -m unittest discover -s tests -v
 ```
 
 `rsinfer_tune` 是主包；`python3 -m sglang_tune` 和旧 SGLang 示例只作为迁移入口。旧配置若直接引用原 evaluator 路径，需把路径前缀改为 `rsinfer_tune/evaluators/`。checkpoint 校验控制器代码与格式，旧版实验应使用原版控制器恢复，不自动迁移。**本机没有 L20/H20：真实 GPU 上的 FlashInfer/Triton 路径、Nsight 捕获、LoadGen SLO 与最终收益必须实测。** CPU smoke 只验证真实上游启动、HTTP/Identity、源码/配置热更新与回退协议。
+
+### 自定义 ShareGPT 负载和提案 skill
+
+在传给 prepare-scenarios 的模板中合并以下字段，保留 llm 中已有的 provider 和模型设置。
+
+    "scenario_matrix": {
+      "scenarios": ["qa", "text-generation", "summarization", "translation", "document", "longcontext"],
+      "concurrencies": [6, 40, 80],
+      "requests": [80, 80]
+    }
+
+Both phases allow every scenario at every listed concurrency. The two request
+counts apply per case, in search (AB) and double-check (AB) order. Each count
+must cover the largest concurrency. The primary objective uses the first
+listed concurrency. Double-check uses its own ShareGPT split and also supplies
+final acceptance against the original baseline. Matching AB blocks are reused
+when they already compare the delivered candidate against the original.
+
+The generated campaign keeps only scenario_matrix for workload configuration.
+scenario_manifest.json freezes both workload plans and their corpus hashes.
+Use prepare-scenarios with a new output directory when updating a prepared
+bundle with the old three-count format.
+
+Generate a new template from a completed RSInfer scenario run:
+
+    python3 -m rsinfer_tune continue-config RUN_DIR --out configs/next.local.json
+
+This carries the delivered commit and flags, removes no-op initial sweeps, and
+leaves the completed run available for review. For older expanded runs it
+derives a compact matrix from the recorded workload names and load points.
+Use prepare-scenarios to freeze the new template before starting the new run.
+
+Built-in skills guide config ranking and kernel proposals. New runs record the
+actual guidance in preflight/tuning_skills.json and the external kernel proposal
+before semantic validation in model_action.json.
+The run also stores each external API exchange under model-dialogues/<session>/.
+The per-call JSON records the round, call purpose, request payload and response
+body, including replies that fail validation. Authentication headers are omitted.
+Read the dialogue with config_rounds/ and trials/*/decision.json to see which
+suggestions were used and how they performed.
+
+Set `"phase_guidance": true` in `llm` for model-guided workload plans.
+Before a baseline or serving comparison, the model may select a subset of the
+frozen scenarios and concurrency points, then choose which of those workloads
+to start first. The configured primary and explicit SLO cases always run. Both
+arms use the same saved `bench_plan.json`. For regular profiling the model
+can select up to two frozen search workloads. The selection is saved in
+`profile_plan.json`. The model can also choose a failed benchmark case for
+diagnostic tracing and suggest additional traces when no operator route is
+eligible. If guidance is unavailable, serving uses the full configured
+matrix and regular profiling uses its configured workloads. These calls
+count against `llm.max_calls`.
+
+For a gateway compatible with Claude, use `llm.provider: "anthropic"`,
+a versioned base URL ending in `/v1`, and `llm.anthropic_auth: "bearer"`
+when the gateway expects an Authorization token. Run `model-check` before
+starting. Campaigns retry transient transport failures with backoff in the
+same pending trial. HTTP errors that require configuration changes pause the
+campaign. Failed requests do not consume a candidate or a successful-model-call slot.
+
+For a focused campaign, set the search workload in `policy.primary`. Compact
+matrices automatically pair it with the matching double-check case. Profiling
+plans include that primary workload, and candidate serving plans include the
+engaged workload when present in the current phase.
+
+With phase guidance enabled, RSInfer can ask the model for new config trials
+when the seed `sweeps` are exhausted and the config-trial budget has room.
+A proposal uses the trace summaries, measured candidate results and selected
+`llm.skills`. Newly proposed deltas are logged in `config_rounds/` and go through
+the same search and double-check AB gates as seed sweeps. Only keys present in baseline
+`flags` are eligible. An empty `sweeps` object allows model proposals from the
+first config trial.
+
+For kernel trials, `tasks` defines the evaluator, editable files and observed
+kernel. Set optional `tasks[].focus` to describe a task-specific hypothesis
+or priority. The model combines that focus, `llm.skills`, and measured profiles
+to choose from eligible task / workload / device routes. The selected
+direction is recorded with the trial and passed to the patch proposal.
+
+Set `policy.optimization_goal` to guide proposals and keep trying viable
+directions up to `max_trials` without the patience cutoff. In RSInfer, once
+configured operator routes are exhausted, the agent can match profiled symbols
+to tracked Python kernel definitions in worker Units and ask the model to
+optimize a newly observed operator. Discovered trials verify dispatch markers
+and serving parity, search and double-check AB. A standalone kernel evaluator
+is available when a task supplies one. Discovery still needs observable
+operators, an authorized model and enough model call budget.
+
+
+### 合入已验收的胜出版本
+
+在 RSInfer 集成分支检出 delivery/winner.json 中的 base_commit。若有 delivery/winner.patch，
+先用 git apply --check --index 预检，再用 git apply --index 应用。
+用 delivery/launch.sh 和新运行目录复验，然后提交通过复验的代码和 kernel diff。
+按 winner.json 的 argv 与 flags 把启动参数保存在对应模型和硬件的部署脚本。
+若主项目要固定该集成版本，先把 RSInfer commit 发布到可获取的远端，再提交新的子模块 gitlink。
+
+### Profile retention
+
+Baseline, rejected candidates, and diagnostic probes keep the extracted trace
+summaries. A promoted candidate's profile also keeps the original Nsight
+capture. The intermediate SQLite export is deleted after analysis.
+
+Preview expired raw profiles, then add `--apply` to remove them:
+
+    python3 -m rsinfer_tune prune-profiles --runs-dir runs --older-than-days 14
+    python3 -m rsinfer_tune prune-profiles --runs-dir runs --older-than-days 14 --apply
+
+Pruning uses file age and skips locked or incomplete runs. Reports, summaries,
+and benchmark checkpoints are preserved. Set `"profile": {"retention_days": 14}`
+(in the existing profile object) to prune automatically at run or resume.
+A value of 0 (default) disables automatic pruning.
+
+### Port and GPU recovery
+
+The local serving launcher tries port through port + port_search_span, inclusive
+(default span 20, clamped at 65535). It retries binding conflicts before the
+benchmark starts. After a successful startup, later legs reuse that port and
+only search higher ports if it becomes occupied. endpoint.json records the
+actual URL and startup log location
+for each leg. An exhausted range pauses the campaign so the run can be resumed
+after a port in the range is free.
+
+The agent waits on the selected GPUs while another workload or tuning lock
+holds them. If a foreign process appears during measurement, the agent stops
+its own server, discards the affected workload or kernel sample, and retries it
+after the configured clean polls. Completed samples are reused on resume.
+Serving process exits are retried twice per incomplete workload before pausing
+the campaign. Profiling and live probes still retry as a unit.
+
+GPU snapshots distinguish foreign processes from allocations attributed to an
+exiting worker. The next measurement waits for those allocations to clear. A
+live foreign PID or framebuffer usage outside the recorded allocation budget
+still counts as occupancy. gpu_status.json records `retiring_allocations` and
+unexplained memory per GPU. gpu_watch.unattributed_memory_mib sets the driver
+overhead tolerance (default 512 MiB). gpu_watch.wait_timeout_s and
+gpu_watch.max_retries cap failures of the occupancy monitor itself,
+without imposing a deadline on a known foreign process.

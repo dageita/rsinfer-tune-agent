@@ -1,8 +1,10 @@
 import json
 import os
 import socket
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -14,6 +16,11 @@ from rsinfer_tune.planner import Planner
 class LLMConfigTest(unittest.TestCase):
     def parse(self, url, **kwargs):
         return LLM.parse({"provider": "openai_compatible", "model": "mock", "base_url": url, **kwargs})
+
+    def test_model_call_budget_accepts_1000(self):
+        self.assertEqual(self.parse("http://localhost:8080/v1", max_calls=1000).max_calls, 1000)
+        with self.assertRaisesRegex(TuneError, "llm.max_calls"):
+            self.parse("http://localhost:8080/v1", max_calls=1001)
 
     def test_non_loopback_http_requires_a_boolean_opt_in(self):
         url = "http://10.20.30.40:8080/v1"
@@ -92,6 +99,61 @@ class PlannerTest(unittest.TestCase):
         with self.assertRaisesRegex(TuneError, "budget"):
             planner.rank(["a", "b"], {})
 
+    def test_dialogue_records_wire_payload_and_unusable_response_without_headers(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"TUNE_TEST_KEY": "fake-secret"}):
+            trace = Path(temp) / "model-dialogues" / "session"
+            cfg = LLM.parse({"provider": "openai_compatible", "base_url": self.url,
+                             "model": "wrong", "key_env": "TUNE_TEST_KEY"})
+            with self.assertRaises(TuneError):
+                Planner(cfg, trace_dir=trace).rank(["a", "b"], {}, round_number=4)
+            raw = (trace / "0001-rank.json").read_text()
+            receipt = json.loads(raw)
+            self.assertEqual(receipt["round"], 4)
+            self.assertEqual(receipt["request"], self.calls[0][2])
+            self.assertEqual(receipt["status"], "response_received")
+            self.assertIn("choices", json.loads(receipt["response_body"]))
+            self.assertNotIn("fake-secret", raw)
+
+    def test_transient_transport_errors_retry_same_call_without_spending_budget(self):
+        from rsinfer_tune.common import HTTPFailure
+
+        cfg = LLM.parse({"provider": "openai_compatible", "base_url": self.url, "model": "mock",
+                         "key_env": "", "max_calls": 1})
+        tracker = mock.Mock()
+        planner = Planner(cfg, on_call=tracker, retry_transport=True)
+        failures = [HTTPFailure("refused", retryable=True), HTTPFailure("busy", retryable=True)]
+        response = json.dumps({"choices": [{"message": {"content": '{"order":["b","a"]}'}}]}).encode()
+        with mock.patch("rsinfer_tune.planner.http", side_effect=[*failures, response]) as request, \
+             mock.patch.object(planner, "_wait_retry") as delay:
+            self.assertEqual(planner.rank(["a", "b"], {}), ["b", "a"])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual([c.args[0] for c in delay.call_args_list], [5, 10])
+        tracker.assert_called_once_with(1)
+        self.assertEqual(planner.calls, 1)
+
+    def test_bad_credentials_pause_without_spending_trial_call(self):
+        from rsinfer_tune.common import HTTPFailure
+        from rsinfer_tune.control import Paused
+
+        cfg = LLM.parse({"provider": "openai_compatible", "base_url": self.url, "model": "mock", "key_env": ""})
+        planner = Planner(cfg, retry_transport=True)
+        with mock.patch("rsinfer_tune.planner.http", side_effect=HTTPFailure("401", retryable=False)):
+            with self.assertRaisesRegex(Paused, "Pending trial preserved"):
+                planner.rank(["a"], {})
+        self.assertEqual(planner.calls, 0)
+
+    def test_phase_guidance_only_accepts_declared_workloads(self):
+        cfg = LLM.parse({"provider": "openai_compatible", "base_url": self.url,
+                         "model": "mock", "key_env": "", "phase_guidance": True})
+        planner = Planner(cfg)
+        with mock.patch.object(planner, "_ask", return_value={"reason": "Sample higher concurrency", "workloads": ["qa-c40"]}) as ask:
+            result = planner.guide("profiling", "Select an extra trace", {"qa-c40": {}}, {}, limit=2)
+            self.assertEqual(result["workloads"], ["qa-c40"])
+            self.assertEqual(ask.call_args.kwargs["purpose"], "profiling")
+        with mock.patch.object(planner, "_ask", return_value={"reason": "other", "workloads": ["unknown"]}):
+            with self.assertRaisesRegex(TuneError, "unknown/repeated"):
+                planner.guide("bench", "Select a failed case", {"qa-c40": {}}, {})
+
     def test_messages_has_expected_headers(self):
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "fake-secret"}):
             planner = Planner(LLM.parse({"provider": "anthropic", "base_url": self.url, "model": "mock"}))
@@ -150,3 +212,51 @@ class PlannerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ProposalGuidanceTest(unittest.TestCase):
+    def test_bundled_skills(self):
+        from rsinfer_tune.tuning_skills import load_skills
+
+        cfg = LLM.parse({"skills": ["gpu-bottlenecks", "serving-impact"]})
+        guidance = load_skills(cfg.skills)
+        self.assertIn("occupancy", guidance["gpu-bottlenecks"])
+        self.assertEqual(list(guidance), list(cfg.skills))
+        with self.assertRaisesRegex(TuneError, "unknown llm.skills"):
+            LLM.parse({"skills": ["unknown"]})
+
+    def test_skill_guides_rank_and_kernel_but_not_probe(self):
+        cfg = LLM.parse({"provider": "openai_compatible", "model": "fixture",
+                         "base_url": "http://localhost:1234", "key_env": "",
+                         "skills": ["gpu-bottlenecks"]})
+        planner = Planner(cfg)
+        answers = [{"order": ["one"]}, {"kind": "stop", "hypothesis": "no route"},
+                   {"ready": True}]
+        responses = [json.dumps({"choices": [{"message": {"content": json.dumps(a)}}]}).encode()
+                     for a in answers]
+        with mock.patch("rsinfer_tune.planner.http", side_effect=responses) as http:
+            self.assertEqual(planner.rank(["one"], {}), ["one"])
+            self.assertEqual(planner.suggest({"required_trace_marker": "tune_test123"})["kind"],
+                             "stop")
+            self.assertTrue(planner.probe()["ready"])
+        messages = [call.kwargs["body"]["messages"][0]["content"] for call in http.call_args_list]
+        self.assertIn("GPU bottlenecks", messages[0])
+        self.assertIn("GPU bottlenecks", messages[1])
+        self.assertNotIn("GPU bottlenecks", messages[2])
+
+    def test_trace_marker_suffix_alias(self):
+        from rsinfer_tune.source import normalize_trace_marker, validate_action
+        from types import SimpleNamespace
+
+        action = {"kind": "patch", "hypothesis": "Wider tile", "trace_marker": "Tune_FullTile",
+                  "edits": [{"path": "kernel.py", "old": "kernel()",
+                             "new": "def kernel_Tune_FullTile(): pass\nkernel_Tune_FullTile()"}]}
+        marker = "tune_r0123456789ab_t005_kernel"
+        task = SimpleNamespace(files=["kernel.py"])
+        normalized = validate_action(normalize_trace_marker(action, marker), task)
+        self.assertEqual(normalized["trace_marker"], marker)
+        self.assertEqual(normalized["edits"][0]["new"].count(marker), 2)
+        self.assertEqual(action["trace_marker"], "Tune_FullTile")
+        self.assertEqual(normalized["edits"][0]["old"], "kernel()")
+        unchanged = {**action, "edits": [{**action["edits"][0], "new": "other()"}]}
+        with self.assertRaisesRegex(TuneError, "trace_marker"):
+            validate_action(normalize_trace_marker(unchanged, marker), task)

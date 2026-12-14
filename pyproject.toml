@@ -16,3 +16,6 @@ rsinfer-tune = "rsinfer_tune.cli:rsinfer_main"
 
 [tool.setuptools.packages.find]
 include = ["sglang_tune*", "rsinfer_tune*"]
+
+[tool.setuptools.package-data]
+rsinfer_tune = ["skills/*.md"]

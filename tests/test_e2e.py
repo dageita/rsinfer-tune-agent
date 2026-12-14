@@ -225,7 +225,12 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         self.assertTrue(any("engagement gate" in t.get("reason", "") for t in trials), trials)
         final = report["verified_comparison"]["workloads"]["mixed"]["output_throughput"]
         self.assertAlmostEqual(final["gain_pct"], 30)
-        self.assertTrue((run / "final" / "engagement" / "mixed" / "trace.sqlite").is_file())
+        self.assertTrue((run / "final" / "engagement" / "mixed" / "trace.json").is_file())
+        self.assertFalse(list((run / failed_ab["diagnosis"]).rglob("*.nsys-rep")))
+        for item in trials:
+            folder = run / "profiles" / ("after-" + item["trial"])
+            self.assertEqual(bool(list(folder.rglob("*.nsys-rep"))), item["status"] == "promoted")
+            self.assertFalse(list(folder.rglob("trace.sqlite")))
         self.assertEqual(git(run / "repo", "rev-parse", "refs/tune/winner").strip(), report["winner_commit"])
         self.assertEqual(git(run / "repo", "rev-parse", "refs/heads/tune/L20/base").strip(), self.base)
         self.assertEqual(len(list((run / "candidate_pool").glob("*.json"))), 2)
@@ -253,19 +258,20 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         self.assertFalse((run / "delivery" / "winner.patch").exists())
         self.assertIn("p99_ttft_ms", str(report["verified_comparison"]["violations"]))
 
-    def test_gpu_contamination_discards_entire_group_and_resumes_after_clear(self):
+    def test_gpu_contamination_retries_affected_case_after_clear(self):
         self.cfg["profile"] = {"enabled": False}
+        self.cfg["workloads"].append({**self.cfg["workloads"][0], "id": "second"})
         self.cfg.pop("gpus")
         self.cfg["gpu_count"] = 1
         delay = Path(self.cfg["model_path"]) / "bench-delay"
         delay.write_text("0.8")
         def disturb():
-            self.wait_for(lambda: bool(list((self.root / "runs").glob("run-*/baseline/mixed/client.json"))))
+            self.wait_for(lambda: bool(list((self.root / "runs").glob("run-*/baseline/second/client.json"))))
             with self.foreign.open("w") as f:
                 f.write(str(os.getpid()))
-            self.wait_for(lambda: bool(list((self.root / "runs").glob("run-*/baseline/evidence.json"))) and
+            self.wait_for(lambda: bool(list((self.root / "runs").glob("run-*/baseline/second/evidence.json"))) and
                           any(json.loads(p.read_text())["state"] == "discarded" for p in
-                              (self.root / "runs").glob("run-*/baseline/evidence.json")))
+                              (self.root / "runs").glob("run-*/baseline/second/evidence.json")))
             self.wait_for(lambda: any(json.loads(p.read_text())["state"] == "waiting_gpu" for p in
                                      (self.root / "runs").glob("run-*/status.json")))
             self.foreign.unlink()
@@ -274,17 +280,20 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         run, report = self.run_campaign()
         thread.join(8)
         self.assertFalse(failures)
-        self.assertEqual(report["baseline_artifact"], "baseline-retry-0002")
-        self.assertEqual(json.loads((run / "baseline/evidence.json").read_text())["state"], "discarded")
-        self.assertEqual(json.loads((run / "baseline-retry-0002/evidence.json").read_text())["state"], "clean")
+        self.assertEqual(report["baseline_artifact"], "baseline")
+        self.assertTrue((run / "baseline/.checkpoints/mixed.json").is_file())
+        self.assertFalse((run / "baseline/mixed-retry-0002").exists())
+        self.assertEqual(json.loads((run / "baseline/second/evidence.json").read_text())["state"], "discarded")
+        self.assertEqual(json.loads((run / "baseline/second-retry-0002/evidence.json").read_text())["state"], "clean")
         self.assertEqual(json.loads((run / "gpus.json").read_text())[0]["uuid"], "GPU-12ab")
 
     def test_pause_then_resume_keeps_completed_ab_and_intact_git(self):
         self.cfg["profile"] = {"enabled": False}
+        self.cfg["workloads"].append({**self.cfg["workloads"][0], "id": "second"})
         self.cfg["sweeps"] = {"eligible": {"--max-running-requests": 16}}
         def stop_during_aba():
             self.wait_for(lambda: bool(list((self.root / "runs").glob(
-                "run-*/trials/t001-config/serving/block-01/a1/mixed/client.json"))))
+                "run-*/trials/t001-config/serving/block-01/a1/second/client.json"))))
             request_stop(self.run_path())
         thread, failures = self.async_helper(stop_during_aba)
         with self.assertRaises(Paused):
@@ -292,6 +301,8 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         thread.join(8)
         self.assertFalse(failures)
         run = self.run_path()
+        receipt_path = run / "trials/t001-config/serving/block-01/a1/.checkpoints/mixed.json"
+        before = receipt_path.read_bytes()
         old_ab = (run / "trials/t001-config/ab/comparison.json").read_bytes()
         state = json.loads((run / "checkpoint.json").read_text())
         self.assertIn("ab", state["pending"]["steps"])
@@ -310,7 +321,10 @@ p.write_text('Section Name,Metric Name,Metric Unit,Metric Value\\nSpeed Of Light
         _, report = self.output()
         self.assertEqual(report["status"], "improved")
         self.assertEqual(len(report["trials"]), 1)
-        self.assertIn("serving-retry", report["trials"][0]["aba"])
+        self.assertEqual(report["trials"][0]["aba"], "trials/t001-config/serving")
+        self.assertTrue((run / report["trials"][0]["aba"] / "block-01/a1/second-retry-0002").is_dir())
+        self.assertEqual(receipt_path.read_bytes(), before)
+        self.assertFalse((receipt_path.parent.parent / "mixed-retry-0002").exists())
         self.assertEqual((run / "trials/t001-config/ab/comparison.json").read_bytes(), old_ab)
         self.assertEqual(git(run / "repo", "rev-parse", "refs/heads/tune/L20/bases/t001-config").strip(), self.base)
 

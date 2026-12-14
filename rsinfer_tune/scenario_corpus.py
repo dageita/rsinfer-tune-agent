@@ -74,9 +74,11 @@ def sized_prompt(codec, raw, target, special):
 def build_corpora(raw, corpora, codec, special, folder):
     inputs = sharegpt_prompts(raw)
     random.Random(909132).shuffle(inputs)
-    # Holdout never consumes a source row from the search split.
-    split = max(1, len(inputs) // 3)
-    partitions = {"search": inputs[:split], "holdout": inputs[split:]}
+    # Keep confirmation source rows independent of the search prompts.
+    need = {phase: max(spec["count"] for spec in corpora.values() if spec["phase"] == phase)
+            for phase in ("search", "double_check")}
+    split = len(inputs) * need["search"] // sum(need.values())
+    partitions = {"search": inputs[:split], "double_check": inputs[split:]}
     seen_by_length = {}
     descriptors = {}
     for name, spec in sorted(corpora.items(), key=lambda x: (x[1]["phase"] != "search", x[1]["input_len"])):

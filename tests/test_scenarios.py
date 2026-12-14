@@ -14,7 +14,7 @@ from rsinfer_tune.evaluators import rsinfer_http
 from rsinfer_tune.measure import compare_serving
 from rsinfer_tune.planner import config_rank, scenario_feedback
 from rsinfer_tune.scenario_corpus import build_corpora, sharegpt_prompts
-from rsinfer_tune.scenarios import QWEN35_9B, SCRIPT_CONCURRENCIES, matrix, prepare, verify_corpus
+from rsinfer_tune.scenarios import QWEN35_9B, SCRIPT_CONCURRENCIES, matrix, prepare, verify_corpus, verify_workload_plan
 from rsinfer_tune.runner import digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,8 +38,8 @@ class ScenarioContract(unittest.TestCase):
         suite = matrix(10, SCRIPT_CONCURRENCIES)
         self.assertEqual(SCRIPT_CONCURRENCIES, (1, 10, 20, 30, 40, 50, 60, 70, 80,
                                                 90, 100, 110, 120, 130, 140, 150, 200))
-        self.assertEqual((len(suite["search"]), len(suite["holdout"])), (3, 102))
-        self.assertEqual({(w["input_len"], w["output_len"]) for w in suite["holdout"]},
+        self.assertEqual((len(suite["search"]), len(suite["double_check"])), (3, 102))
+        self.assertEqual({(w["input_len"], w["output_len"]) for w in suite["double_check"]},
                          {(128, 256), (128, 1024), (512, 512), (1024, 256), (2048, 512), (4096, 1024)})
         self.assertTrue(all(w["requests"] == 10 * w["concurrency"] and w["rate"] == 20
                             and w["exact_input_len"] for rows in suite.values() for w in rows))
@@ -51,7 +51,7 @@ class ScenarioContract(unittest.TestCase):
         raw += [raw[0], {"conversations": [{"from": "gpt", "value": "wrong role"}, {"from": "human", "value": "reply"}]}]
         self.assertEqual(len(sharegpt_prompts(raw)), 40)
         spec = {f"prompts/{phase}.json": {"phase": phase, "input_len": 11, "count": 7}
-                for phase in ("search", "holdout")}
+                for phase in ("search", "double_check")}
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             codec = CharacterCodec()
@@ -74,6 +74,8 @@ class ScenarioContract(unittest.TestCase):
             write_json(dataset, source_rows(100))
             raw = strict_json((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_bytes())
             raw.update(python=sys.executable, model_path="model", output_dir="runs", tasks=[])
+            raw["scenario_matrix"] = {"scenarios": ["qa", "text-generation"],
+                                      "concurrencies": [1, 2], "requests": [10, 12]}
             tmpl = root / "source.json"
             write_json(tmpl, raw)
             versions = {"transformers": "fixture", "tokenizers": "fixture"}
@@ -88,20 +90,30 @@ class ScenarioContract(unittest.TestCase):
 
             out = root / "bundle"
             with mock.patch("rsinfer_tune.scenarios.run", side_effect=fake_run) as call:
-                result = prepare(tmpl, dataset, out, 1, (1,))
+                result = prepare(tmpl, dataset, out, None, None)
             self.assertEqual(call.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")
-            self.assertEqual((result["search_cases"], result["holdout_cases"]), (3, 6))
+            self.assertEqual((result["search_cases"], result["double_check_cases"]), (4, 4))
             cfg = Config.load(out / "campaign.json")
             self.assertEqual(cfg.model_path, model.resolve())
             self.assertEqual(cfg.output_dir, root.resolve() / "runs")
             self.assertEqual(cfg.policy.primary, "text-generation-c1")
+            verify_workload_plan(cfg)
+            edited = json.loads((out / "campaign.json").read_text())
+            self.assertEqual(edited["scenario_matrix"], raw["scenario_matrix"])
+            self.assertFalse({"workloads", "double_check_workloads", "final_workloads"} & edited.keys())
+            manifest = json.loads((out / "scenario_manifest.json").read_text())
+            self.assertEqual(set(manifest["benchmark"]), {"search", "double_check"})
+            edited["scenario_matrix"]["requests"][0] += 1
+            edited_cfg = Config.parse(edited, base_dir=out)
+            with self.assertRaisesRegex(TuneError, "differs from the prepared plan.*prepare-scenarios"):
+                verify_workload_plan(edited_cfg)
             sig = {"model_config_sha256": digest(model / "config.json"),
-                   "files": {str(w.prompts): {"sha256": digest(w.prompts)} for w in (*cfg.workloads, *cfg.final_workloads)},
+                   "files": {str(w.prompts): {"sha256": digest(w.prompts)} for w in (*cfg.workloads, *cfg.double_check_workloads)},
                    "versions": {"packages": versions}}
             self.assertEqual(verify_corpus(cfg, sig)["dataset_sha256"], digest(dataset))
             with self.assertRaisesRegex(TuneError, "output directory already exists"):
-                prepare(tmpl, dataset, out, 1, (1,))
-            sig["files"][str(cfg.final_workloads[0].prompts)]["sha256"] = "corrupt"
+                prepare(tmpl, dataset, out, None, None)
+            sig["files"][str(cfg.double_check_workloads[0].prompts)]["sha256"] = "corrupt"
             with self.assertRaisesRegex(TuneError, "differs from the prepared manifest"):
                 verify_corpus(cfg, sig)
 
@@ -144,6 +156,219 @@ class ScenarioContract(unittest.TestCase):
         self.assertEqual(feedback[0]["signal"], "ttft_or_queue")
         options = {"graph": {"plan.graph_buckets": [1, 2]}, "prefill": {"sched.token_budget": 1024}}
         self.assertEqual(config_rank(options, {}, cfg, feedback)[0], "prefill")
+
+
+class CustomScenarioMatrixTest(unittest.TestCase):
+    def test_profile_review_selects_only_unprofiled_cases_and_resumes_without_repeating(self):
+        from rsinfer_tune.workflow import Campaign
+
+        campaign = Campaign.__new__(Campaign)
+        workloads = tuple(Workload.parse({"id": f"qa-c{c}", "requests": 80, "concurrency": c, "output_len": 8},
+                                         ROOT, "rsinfer") for c in (6, 40, 80))
+        campaign.cfg = SimpleNamespace(tasks=("task",), workloads=workloads,
+                                       profile=SimpleNamespace(enabled=True), llm=SimpleNamespace(phase_guidance=True),
+                                       policy=SimpleNamespace(objective="output_throughput"))
+        campaign.current = SimpleNamespace(name="original")
+        campaign.state = {"profiles": {"qa-c6": {}}}
+        campaign.save = mock.Mock()
+        campaign.phase_guidance = mock.Mock(return_value={"workloads": ["qa-c40"], "reason": "Compare batches"})
+        campaign.collect = mock.Mock(return_value={"qa-c40": {}})
+        with mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}), \
+             mock.patch("rsinfer_tune.workflow.operator_weights", return_value=[]):
+            campaign.supplementary_profiles()
+            campaign.supplementary_profiles()
+        self.assertEqual(set(campaign.phase_guidance.call_args.args[2]), {"qa-c40", "qa-c80"})
+        campaign.collect.assert_called_once_with(campaign.current, "supplemental-original", ["qa-c40"])
+        self.assertIn("qa-c40", campaign.profiles)
+
+    def test_generated_config_continues_after_seeds_and_rejects_duplicate(self):
+        from rsinfer_tune.workflow import Campaign
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            base = {"sched.max_batch": 16}
+            c.cfg = SimpleNamespace(
+                rsinfer=SimpleNamespace(max_rows=32), llm=SimpleNamespace(phase_guidance=True),
+                gpu_product="L20", flags=base, sweeps={"batch_8": {"sched.max_batch": 8}},
+                policy=SimpleNamespace(config_trials=10, max_trials=20, patience=5, adaptive_config=True,
+                                       objective="output_throughput"))
+            c.runner = SimpleNamespace(effective_flags=lambda flags: flags)
+            c.current = SimpleNamespace(flags=base, rev=SimpleNamespace(commit="base"))
+            c.state = {"pending": None, "profiles": {}, "stale": 1, "records": [
+                {"kind": "config", "trial": "t001-config", "action": {"id": "batch_8"},
+                 "status": "rejected", "commit": "base", "flags": {"sched.max_batch": 8}}]}
+            c.event = mock.Mock()
+            c.save = mock.Mock()
+            c.describe = mock.Mock(return_value={})
+            c.planner = mock.Mock(available=True)
+            c.planner.propose_config.side_effect = [
+                {"hypothesis": "Repeat", "flags": {"sched.max_batch": 8}},
+                {"hypothesis": "Moderate batching", "flags": {"sched.max_batch": 12}},
+            ]
+            trial = c.config_trial()
+            self.assertIs(c.config_trial(), trial)
+            self.assertEqual(trial["action"]["flags"], {"sched.max_batch": 12})
+            self.assertEqual(trial["action"]["proposal_origin"], "external_model")
+            self.assertEqual(c.planner.propose_config.call_count, 2)
+
+    def test_kernel_direction_selects_an_eligible_route_and_carries_a_hypothesis(self):
+        from rsinfer_tune.workflow import Campaign
+
+        c = Campaign.__new__(Campaign)
+        c.cfg = SimpleNamespace(
+            tasks=(SimpleNamespace(id="gdn", max_attempts=2, manual_actions=(), focus="State I/O"),),
+            llm=SimpleNamespace(phase_guidance=True, allow_patches=True, max_calls=10),
+            gpu_product="L20", policy=SimpleNamespace(max_trials=20, patience=5, objective="output_throughput"))
+        c.current = SimpleNamespace()
+        c.state = {"pending": None, "profiles": {}, "stale": 0, "attempted": {}, "stopped": [], "records": []}
+        c.save = mock.Mock()
+        c.event = mock.Mock()
+        c.describe = mock.Mock(return_value={})
+        c.planner = mock.Mock(available=True, calls=0)
+        c.planner.guide.return_value = {"routes": ["gdn/qa-c40/0"], "reason": "Test state traffic"}
+        routes = [{"task": "gdn", "case": case, "device": "0"} for case in ("qa-c6", "qa-c40")]
+        with mock.patch("rsinfer_tune.workflow.shortlist", return_value=routes):
+            trial = c.kernel_trial()
+        self.assertEqual(trial["action"]["route"]["case"], "qa-c40")
+        self.assertEqual(trial["action"]["direction"], "Test state traffic")
+        self.assertEqual(c.planner.guide.call_args.args[2]["gdn/qa-c40/0"]["task_focus"], "State I/O")
+
+    def test_unconfigured_observed_kernel_maps_to_a_tracked_worker_unit(self):
+        from rsinfer_tune.discovery import observed_routes
+        from rsinfer_tune.source import git
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folder = root / "engine/kernels/demo"
+            folder.mkdir(parents=True)
+            (folder / "unit.toml").write_text('[unit]\nid="kernels.demo"\nkind="logic"\nprocess=["worker"]\n')
+            (folder / "ops.py").write_text("def hot_kernel():\n    pass\n")
+            (folder / "untracked.py").write_text("def external_kernel():\n    pass\n")
+            git(root, "init", "-q")
+            git(root, "add", "engine/kernels/demo/unit.toml", "engine/kernels/demo/ops.py")
+            rev = SimpleNamespace(path=root, commit="anchor")
+            cfg = SimpleNamespace(tasks=(), gpu_count=1, profile=SimpleNamespace(min_calls=8, min_share_pct=2))
+            top = [{"name": f"void {name}(int)", "calls": 100, "share_pct": 0.5}
+                   for name in ("hot_kernel", "external_kernel")]
+            profiles = {"qa-c40": {"representative_device": "0", "devices": {"0": {"top": top}}}}
+            routes = observed_routes(rev, profiles, cfg, [], lambda: None)
+            route, = routes.values()
+            self.assertEqual(route["unit"], "kernels.demo")
+            self.assertEqual(route["symbol"], "hot_kernel")
+            self.assertEqual(route["files"], ["engine/kernels/demo/ops.py"])
+            tried = [{"kind": "kernel", "parent_commit": rev.commit,
+                      "action": {"discovered": True, "route": route}}]
+            retry, = observed_routes(rev, profiles, cfg, tried, lambda: None).values()
+            self.assertEqual(retry["attempt"], 2)
+            retry, = observed_routes(rev, profiles, cfg, tried * 3, lambda: None).values()
+            self.assertEqual(retry["attempt"], 4)
+            stopped = [{**tried[0], "reason": "planner stopped route: no viable optimization"}]
+            self.assertEqual(observed_routes(rev, profiles, cfg, stopped, lambda: None), {})
+
+    def test_goal_does_not_stop_for_patience_but_honors_max_trials(self):
+        from rsinfer_tune.workflow import Campaign
+
+        c = Campaign.__new__(Campaign)
+        c.state = {"records": [{}], "stale": 3}
+        c.cfg = SimpleNamespace(policy=SimpleNamespace(max_trials=2, patience=3, optimization_goal="Raise throughput"))
+        self.assertFalse(c.cutoff())
+        c.state["records"].append({})
+        self.assertTrue(c.cutoff())
+
+    def test_guided_bench_plan_is_shared_by_ab_and_reused_after_resume(self):
+        from rsinfer_tune.workflow import Campaign
+
+        workloads = tuple(Workload.parse({"id": f"qa-c{c}", "requests": 80,
+                                           "concurrency": c, "output_len": 8}, ROOT, "rsinfer")
+                          for c in (6, 40, 80))
+        with tempfile.TemporaryDirectory() as d:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(d)
+            c.state = {"profiles": {}, "records": [], "probes": ["same"]}
+            c.cfg = SimpleNamespace(workloads=workloads, double_check_workloads=(), double_check_primary=None,
+                                    llm=SimpleNamespace(phase_guidance=True), engine="rsinfer", gpu_product="L20",
+                                    policy=Policy.parse({"primary": "qa-c6"}, [w.id for w in workloads]))
+            c.event = mock.Mock()
+            c.phase_guidance = mock.Mock(side_effect=[
+                {"workloads": ["qa-c40"], "reason": "Stress scheduling"},
+                {"workloads": ["qa-c6"], "reason": "Check startup with the primary case"},
+            ])
+            a, b = SimpleNamespace(name="original", flags={}), SimpleNamespace(name="candidate", flags={})
+            def serving(variant, out, **kwargs):
+                row = {**{k: 100 for k in METRICS}, "completed": 80,
+                       "total_input_tokens": 80 * workloads[0].input_len, "total_output_tokens": 640}
+                row["output_throughput"] += 10 if variant == b else 0
+                return {case: row for case in kwargs["workload_ids"]}, ["same"]
+            c.runner = SimpleNamespace(serving_leg=mock.Mock(side_effect=serving))
+            result = c.validation(a, b, c.root / "ab", "AB", 1)
+            self.assertTrue(result["passed"])
+            self.assertEqual(list(result["workloads"]), ["qa-c6", "qa-c40"])
+            self.assertEqual([call.kwargs["workload_ids"] for call in c.runner.serving_leg.call_args_list],
+                             [["qa-c6", "qa-c40"]] * 2)
+            self.assertEqual(c.bench_plan(c.root / "ab", a, b)["workloads"], ["qa-c6", "qa-c40"])
+            self.assertEqual(c.phase_guidance.call_count, 2)
+            with self.assertRaisesRegex(TuneError, "selected workload plan"):
+                compare_serving([[{}, {}]], c.cfg, protocol="AB", workload_ids=["qa-c40"])
+
+    def test_unusable_model_route_does_not_count_as_a_candidate(self):
+        from rsinfer_tune.workflow import Campaign, ProposalUnavailable, Variant
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+            c.cfg = SimpleNamespace(tasks=(SimpleNamespace(id="gdn"),), policy=SimpleNamespace(max_trials=10))
+            c.sources = mock.Mock()
+            c.event = mock.Mock()
+            c.save = mock.Mock()
+            c.substep = mock.Mock(side_effect=ProposalUnavailable("invalid target"))
+            route = {"task": "gdn", "case": "qa-c40", "device": "0"}
+            pending = {"trial": "t001-kernel", "kind": "kernel", "parent": c.describe(c.current),
+                       "action": {"route": route}, "steps": {}}
+            c.state = {"records": [], "pending": pending, "attempted": {"gdn": 1}}
+            c.run_trial(pending)
+            self.assertEqual(c.trials, 0)
+            self.assertIsNone(c.state["pending"])
+            self.assertEqual(c.state["attempted"]["gdn"], 0)
+            self.assertIn("gdn/qa-c40/0", c.state["unusable_routes"]["original"])
+
+    def test_shared_settings_and_phase_selection(self):
+        from rsinfer_tune.config import cases
+        from rsinfer_tune.scenarios import configured_matrix
+
+        spec = {"scenarios": ["qa", "text-generation"], "concurrencies": [3, 9, 12], "requests": [13, 19]}
+        plan, primaries = configured_matrix(spec, ROOT)
+        self.assertEqual(primaries, {"search": "text-generation-c3",
+                                     "double_check": "check-text-generation-c3"})
+        for phase, count in zip(("search", "double_check"), spec["requests"]):
+            values = [(r["concurrency"], r["requests"]) for r in plan[phase]]
+            self.assertEqual(values, [(c, count) for c in (3, 9, 12) for _ in range(2)])
+        with self.assertRaisesRegex(TuneError, "duplicate scenario_matrix concurrency"):
+            configured_matrix({**spec, "concurrencies": [3, 3, 9]}, ROOT)
+        with self.assertRaisesRegex(TuneError, "largest concurrency"):
+            configured_matrix({**spec, "requests": [11, 19]}, ROOT)
+        with self.assertRaisesRegex(TuneError, "search_requests, double_check_requests"):
+            configured_matrix({**spec, "requests": [13, 19, 41]}, ROOT)
+        search, double = (tuple(Workload.parse(row, ROOT, "rsinfer") for row in plan[key])
+                          for key in ("search", "double_check"))
+        cfg = SimpleNamespace(workloads=search, double_check_workloads=double,
+                              double_check_primary=primaries["double_check"],
+                              policy=Policy.parse({"primary": primaries["search"]}, [w.id for w in search]))
+        self.assertEqual(cases(cfg), search)
+        self.assertEqual(cases(cfg, short=True), double)
+        self.assertEqual(cases(cfg, final=True), double)
+        a = {w.id: {**{k: 100 for k in METRICS}, "completed": w.requests,
+                    "total_input_tokens": w.requests * w.input_len,
+                    "total_output_tokens": w.requests * w.output_len} for w in double}
+        b = {key: {**row, "output_throughput": 110} for key, row in a.items()}
+        result = compare_serving([[a, b, a]], cfg, short=True, protocol="ABA")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["primary_workload"], "check-text-generation-c3")
+        result = compare_serving([[a, b, a]], cfg, final=True, protocol="ABA")
+        self.assertTrue(result["passed"])
+        self.assertEqual(list(result["workloads"]), [w.id for w in double])
+        self.assertEqual(result["primary_workload"], "check-text-generation-c3")
 
 
 if __name__ == "__main__":

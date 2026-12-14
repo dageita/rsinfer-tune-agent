@@ -30,6 +30,42 @@ def _columns(conn, table):
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def kernel_matches(rows, patterns, total_ns):
+    matches = {}
+    for label, pattern in patterns.items():
+        regex = re.compile(pattern)
+        calls, elapsed = 0, 0
+        for name, count, ns in rows:
+            if regex.search(name):
+                calls += count
+                elapsed += ns
+        matches[label] = {"calls": calls, "ns": elapsed, "share_pct": 100 * elapsed / total_ns}
+    return matches
+
+
+def rematch_trace(trace, patterns):
+    return {**trace, "devices": {device: {**row, "matches": kernel_matches(
+        row["kernel_totals"], patterns, row["kernel_ns"])} for device, row in trace["devices"].items()}}
+
+
+def paired_routes(routes, search, verification, floor):
+    """Find operators observed on both acceptance loads, using the weaker observed proxy."""
+    candidates = {}
+    for row in routes:
+        if row["case"] in (search, verification) and not row.get("blockers"):
+            candidates.setdefault(row["task"], {})[row["case"]] = row
+    result = []
+    for observed in candidates.values():
+        if search not in observed or verification not in observed:
+            continue
+        a, b = observed[search], observed[verification]
+        score = min(a["headroom_proxy_pct"], b["headroom_proxy_pct"])
+        if score >= floor:
+            result.append({**a, "acceptance_case": verification, "acceptance_device": b.get("device"),
+                           "acceptance_headroom_pct": b["headroom_proxy_pct"], "paired_headroom_pct": score})
+    return sorted(result, key=lambda row: (-row["paired_headroom_pct"], row["task"]))
+
+
 def _summary(conn, patterns, top):
     cols = _columns(conn, KERNEL)
     if not {"deviceId", "start", "end"} <= cols:
@@ -80,20 +116,13 @@ def _summary(conn, patterns, top):
                 last[key] = event
             interval[2] += max(0, end - max(start, interval[1]))
             interval[1] = max(interval[1], end)
-    compiled = {key: re.compile(pattern) for key, pattern in patterns.items()}
     for device, rows in groups.items():
         total = sum(x[2] for x in rows)
-        matches = {label: {"calls": 0, "ns": 0} for label in patterns}
+        matches = kernel_matches(rows, patterns, total)
         categories = {}
-        for name, count, ns in rows:
+        for name, _, ns in rows:
             cat = family(name)
             categories[cat] = categories.get(cat, 0) + ns
-            for label, pattern in compiled.items():
-                if pattern.search(name):
-                    matches[label]["calls"] += count
-                    matches[label]["ns"] += ns
-        for m in matches.values():
-            m["share_pct"] = 100 * m["ns"] / total
         lo, hi, busy = spans[device]
         devices[device] = {
             "kernel_ns": total, "active_span_ns": hi - lo, "gpu_active_ns": busy,
@@ -103,6 +132,7 @@ def _summary(conn, patterns, top):
                      "share_pct": 100 * ns / total, "family": family(name)}
                     for name, calls, ns in rows[:top]],
             "matches": matches,
+            "kernel_totals": rows,
         }
     busiest = max(devices, key=lambda device: devices[device]["gpu_active_ns"])
     # Host CUDA API trace is useful for diagnosis, but summed CUDA API durations

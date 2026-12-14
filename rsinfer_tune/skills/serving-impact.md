@@ -8,3 +8,15 @@ actually executed kernel path so the trace can prove engagement. A microbenchmar
 gain is insufficient when the serving trace or paired results show a regression.
 
 Workflow reference: https://github.com/alibaba/atrex-kernel-agent
+
+For an objective-driven run, start from the primary search and matching
+double-check trace. Compare the weaker attainable gain of the pair. Prefer one
+hypothesis that affects a dominant compute family or critical stall over an
+easy edit to a small operator. Distinguish a library symbol from its Python
+dispatch path. Verify the path with candidate dispatch evidence before claiming
+the family-level share is attributable to the edited Unit.
+
+Reuse clean trace evidence for an identical source revision, flags, workload
+and capture mode. Profile a new incumbent, a newly relevant workload, or a
+material regression whose cause would change the next experiment. A rejected
+candidate does not warrant re-profiling the unchanged baseline.

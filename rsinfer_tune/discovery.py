@@ -27,7 +27,7 @@ def worker_unit(path, root):
     return None
 
 
-def observed_routes(rev, profiles, cfg, records, check, *, excluded_routes=(), excluded_tasks=()):
+def observed_routes(rev, profiles, cfg, records, check, *, excluded_routes=(), excluded_tasks=(), limit=32):
     known_patterns = [re.compile(task.kernel_regex) for task in cfg.tasks]
     attempted = Counter(r["action"]["route"]["task"] for r in records
                         if r["kind"] == "kernel" and r.get("parent_commit") == rev.commit
@@ -90,4 +90,4 @@ def observed_routes(rev, profiles, cfg, records, check, *, excluded_routes=(), e
     primary = getattr(getattr(cfg, "policy", None), "primary", None)
     return dict(sorted(ranked.items(), key=lambda item: (
         item[1]["attempt"], -item[1]["headroom_proxy_pct"] * (1.5 if item[1]["case"] == primary else 1),
-        item[0]))[:32])
+        item[0]))[:limit])

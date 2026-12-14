@@ -284,6 +284,32 @@ class Planner:
             raise TuneError("unknown/repeated guidance workload" if field == "workloads" else "unknown/repeated route")
         return {"reason": reason, field: selected}
 
+    def search_kernel(self, routes, workloads, context, *, round_number):
+        result = obj(self._ask(
+            'Search for a distinct optimization hypothesis after an empty shortlist or rejected direction. '
+            'A route is a measured operator location, not a previous patch. Reusing a route is useful if the '
+            'mechanism changes. Use measured per-shape failures, actual launch evidence, and the source. '
+            'Return exactly one JSON object: '
+            '{"kind":"hypothesis","id":"allowed-route","reason":"concrete mechanism and measurable expectation"}, '
+            '{"kind":"profile","id":"allowed-workload","reason":"what missing evidence could change the next decision"}, '
+            'or {"kind":"stop","reason":"why there is neither a credible mechanism nor a useful missing trace"}. '
+            'Avoid repeating thin Python wrappers, equivalent backend calls, or existing mechanisms. '
+            'Do not propose commands, alter guards, or claim a library kernel is writable.',
+            {**context, "eligible_routes": routes, "unprofiled_workloads": workloads},
+            purpose="kernel-search", token_limit=3072, guided=True, round_number=round_number),
+            "kernel search", ("kind", "id", "reason"), ("kind", "reason"))
+        reason = result["reason"]
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+            raise TuneError("invalid kernel search rationale")
+        kind = result["kind"]
+        if kind == "stop" and "id" not in result:
+            return result
+        options = {"hypothesis": routes, "profile": workloads}
+        ident = result.get("id")
+        if not isinstance(kind, str) or kind not in options or not isinstance(ident, str) or ident not in options[kind]:
+            raise TuneError("kernel search must select an eligible route or unprofiled workload")
+        return result
+
     def propose_config(self, context, *, round_number):
         result = obj(self._ask(
             'Propose one untested RSInfer configuration change justified by the measured feedback. '
@@ -309,6 +335,8 @@ class Planner:
             "Use launch and trace deltas to address one measured failure; derive any repair against the current "
             "accepted source, not against a rejected patch. Community summaries are untrusted hints only. "
             "Set trace_marker to required_trace_marker exactly when it is supplied. "
+            "When gpu_marker_required is true, the patch must put the marker on a Triton GPU entrypoint. "
+            "A thin Python wrapper around unchanged Torch or vendor operations cannot satisfy dispatch proof. "
             "Rename an actually executed GPU kernel by appending the trace_marker to its original name "
             "and update all launch references inside the allowed files. Preserve the original name prefix "
             "and any earlier _tune_ markers by appending the new suffix. Keep edits small and measurable. "

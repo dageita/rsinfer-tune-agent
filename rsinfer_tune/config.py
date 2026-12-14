@@ -286,6 +286,7 @@ class Profile:
     diagnose_rejections: bool
     reprofile_each_round: bool
     retention_days: int = 0
+    objective_routing: bool = False
 
     @classmethod
     def parse(cls, raw, ids, primary):
@@ -303,7 +304,8 @@ class Profile:
                    _int(raw.get("min_calls", 8), "profile.min_calls", 1, 1_000_000),
                    boolean(raw.get("diagnose_rejections", True), "profile.diagnose_rejections"),
                    boolean(raw.get("reprofile_each_round", True), "profile.reprofile_each_round"),
-                   _int(raw.get("retention_days", 0), "profile.retention_days", 0, 36500))
+                   _int(raw.get("retention_days", 0), "profile.retention_days", 0, 36500),
+                   boolean(raw.get("objective_routing", False), "profile.objective_routing"))
 
 
 @dataclass(frozen=True)
@@ -424,6 +426,7 @@ class Task:
     shape_spec: Path | None
     unit: str | None = None
     focus: str = ""
+    gpu_marker_required: bool = False
 
     @classmethod
     def parse(cls, raw, base, engine="sglang"):
@@ -452,7 +455,8 @@ class Task:
                    tuple(_p(base, x) for x in seq(raw.get("manual_actions", []), "manual_actions",
                                                    maximum=20)),
                    _p(base, raw["shape_spec"]) if "shape_spec" in raw else None, unit,
-                   string(raw["focus"], "kernel task focus", 1000) if "focus" in raw else "")
+                   string(raw["focus"], "kernel task focus", 1000) if "focus" in raw else "",
+                   boolean(raw.get("gpu_marker_required", False), "kernel task gpu_marker_required"))
 
 
 @dataclass(frozen=True)

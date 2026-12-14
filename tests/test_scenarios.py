@@ -333,6 +333,107 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             self.assertEqual(c.state["attempted"]["gdn"], 0)
             self.assertIn("gdn/qa-c40/0", c.state["unusable_routes"]["original"])
 
+    def test_empty_direction_searches_a_distinct_hypothesis_after_material_failure(self):
+        from rsinfer_tune.workflow import Campaign, Variant
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+            task = SimpleNamespace(id="gemm", max_attempts=3, manual_actions=(), focus="Real GEMM dispatch")
+            workloads = tuple(Workload.parse({"id": f"qa-c{k}", "requests": 80,
+                                               "concurrency": k, "output_len": 8}, ROOT, "rsinfer")
+                              for k in (40, 80))
+            c.cfg = SimpleNamespace(
+                tasks=(task,), engine="rsinfer", gpu_product="L20", workloads=workloads,
+                double_check_primary="check-qa-c40", profile=SimpleNamespace(min_headroom_pct=0.5),
+                llm=SimpleNamespace(phase_guidance=True, allow_patches=True, max_calls=100),
+                policy=SimpleNamespace(primary="qa-c40", objective="output_throughput", min_gain_pct=2,
+                                       optimization_goal="Raise GEMM throughput"))
+            write_json(c.root / "kernel/comparison.json", {"gain_pct": -0.74, "shapes": {"bias": {"worst_pair_pct": -9.42}}})
+            profile = {"representative_device": "0", "devices": {"0": {"top": []}}}
+            c.state = {"profiles": {"qa-c40": profile, "check-qa-c40": profile}, "stopped": [], "attempted": {"gemm": 1},
+                       "records": [{"trial": "t001-kernel", "kind": "kernel", "action": {"direction": "torch.mm"},
+                                    "status": "rejected", "kernel_evidence": "kernel"}]}
+            c.sources = mock.Mock()
+            c.control = mock.Mock()
+            c.event = mock.Mock()
+            c.save = mock.Mock()
+            c.collect = mock.Mock(return_value={"qa-c80": {}})
+            c.planner = mock.Mock(available=True, calls=5)
+            c.planner.guide.return_value = {"routes": [], "reason": "Previous implementation failed"}
+            c.planner.search_kernel.side_effect = [
+                {"kind": "profile", "id": "qa-c80", "reason": "Compare shape pressure"},
+                {"kind": "hypothesis", "id": "gemm/qa-c40/0", "reason": "Use split-K Triton only on the hot shape"},
+            ]
+            rows = [{"task": "gemm", "case": case, "device": "0", "headroom_proxy_pct": 18}
+                    for case in ("qa-c40", "check-qa-c40")]
+            with mock.patch("rsinfer_tune.workflow.operator_weights", return_value=rows), \
+                 mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}), \
+                 mock.patch("rsinfer_tune.workflow.observed_routes", return_value={}):
+                candidate = c.objective_kernel_trial()
+            self.assertEqual(candidate["trial"], "t002-kernel")
+            self.assertEqual(candidate["action"]["attempt"], 2)
+            self.assertIn("split-K", candidate["action"]["direction"])
+            c.collect.assert_called_once_with(c.current, "objective-review-original-1", ["qa-c80"])
+            self.assertEqual(c.planner.search_kernel.call_args.args[2]["recent"][0]
+                             ["measured_kernel_comparison"]["shapes"]["bias"]["worst_pair_pct"], -9.42)
+
+    def test_gpu_marker_task_rejects_python_wrapper_before_measurement(self):
+        from rsinfer_tune.workflow import Campaign
+
+        c = Campaign.__new__(Campaign)
+        task = SimpleNamespace(id="gemm", files=("engine/kernels/reference/ops.py",), gpu_marker_required=True)
+        c.cfg = SimpleNamespace(tasks=(task,))
+        c.current = SimpleNamespace(engagements=(), rev=SimpleNamespace(commit="base"))
+        c.state = {"actions_seen": []}
+        raw = {"kind": "patch", "hypothesis": "Change the launch", "trace_marker": "tune_probe",
+               "edits": [{"path": task.files[0], "old": "def linear(x): pass",
+                          "new": "def linear_tune_probe(x): return torch.mm(x, x)"}]}
+        with self.assertRaisesRegex(TuneError, "Triton GPU entrypoint"):
+            c.validated_proposal(raw, {"action": {}}, task)
+        raw["edits"][0]["new"] = "@triton.jit\ndef linear_tune_probe(x):\n    pass"
+        self.assertEqual(c.validated_proposal(raw, {"action": {}}, task)["kind"], "patch")
+
+    def test_paired_routes_reject_search_only_and_low_headroom_operators(self):
+        from rsinfer_tune.profile import paired_routes
+
+        rows = [{"task": task, "case": case, "headroom_proxy_pct": score}
+                for task, case, score in (("gemm", "qa-c40", 14), ("gemm", "check-qa-c40", 11),
+                                          ("conv", "qa-c40", 16), ("norm", "qa-c40", 3),
+                                          ("norm", "check-qa-c40", 0.8))]
+        found, = paired_routes(rows, "qa-c40", "check-qa-c40", 2)
+        self.assertEqual(found["task"], "gemm")
+        self.assertEqual(found["paired_headroom_pct"], 11)
+
+    def test_clean_profile_cache_rematches_full_trace_and_separates_modes_and_flags(self):
+        from rsinfer_tune.workflow import Campaign
+
+        with tempfile.TemporaryDirectory() as d:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(d)
+            c.cfg = SimpleNamespace(profile=SimpleNamespace(objective_routing=True), gpu_count=1,
+                                    workload=lambda name: SimpleNamespace(id=name))
+            c.event = mock.Mock()
+            c.runner = SimpleNamespace(guarded=lambda label, path, fn: (fn(path), path))
+            def capture(variant, w, patterns, out, **kwargs):
+                trace = {"devices": {"0": {"kernel_ns": 100,
+                                           "kernel_totals": [["dominant", 99, 90], ["marker", 3, 10]],
+                                           "top": [{"name": "dominant"}], "matches": {}}}}
+                write_json(out / "trace.json", trace)
+                return trace
+            c.capture_profile = mock.Mock(side_effect=capture)
+            v = SimpleNamespace(name="original", rev=SimpleNamespace(commit="same"), flags={"x": 1})
+            c.profile_sample(v, "qa-c40", {}, c.root / "first", "original")
+            trace, path = c.profile_sample(v, "qa-c40", {"m": "marker"}, c.root / "second", "same")
+            self.assertEqual(path, c.root / "first")
+            self.assertEqual(trace["devices"]["0"]["matches"]["m"]["calls"], 3)
+            self.assertEqual(c.capture_profile.call_count, 1)
+            c.profile_sample(v, "qa-c40", {}, c.root / "diag", "diagnostic", diagnostic=True)
+            v.flags = {"x": 2}
+            c.profile_sample(v, "qa-c40", {}, c.root / "different", "changed")
+            self.assertEqual(c.capture_profile.call_count, 3)
+
     def test_shared_settings_and_phase_selection(self):
         from rsinfer_tune.config import cases
         from rsinfer_tune.scenarios import configured_matrix

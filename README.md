@@ -211,6 +211,31 @@ operators, an authorized model and enough model call budget.
 按 winner.json 的 argv 与 flags 把启动参数保存在对应模型和硬件的部署脚本。
 若主项目要固定该集成版本，先把 RSInfer commit 发布到可获取的远端，再提交新的子模块 gitlink。
 
+### Objective-driven operator search
+
+Enable `profile.objective_routing` to profile the primary search case and its
+matching double-check case. Configured and discovered operators compete on the
+weaker headroom estimate of the pair. For throughput goals the estimate must
+meet the configured minimum gain. An estimate guides which experiment to run;
+promotion still depends on measured serving A/B and dispatch on both workloads.
+
+An empty route recommendation triggers `kernel-search` before stopping. The model
+sees previous patch excerpts and per-shape measurements. It can suggest a
+different implementation for the same measured route or request one missing
+workload trace at a time, with at most two additional traces per incumbent. A
+task can require a named Triton entrypoint with `gpu_marker_required` so
+renaming a Python wrapper is rejected before a microbenchmark.
+
+For Qwen3.5-9B on L20, the v5 campaign includes a BF16 projection evaluator
+for `gemm.linear@1`. CUTLASS-family share is a routing signal. The candidate
+must prove that its changed kernel is dispatched and improves serving.
+
+Clean trace summaries are cached within a run by source commit, complete
+effective flags, workload ID and capture mode. Rejection reuses incumbent
+traces, marker checks can rematch cached kernel counts, and promotion collects
+only missing traces for the new incumbent. Extra diagnostic captures are
+reserved for measured regressions outside configured limits.
+
 ### Profile retention
 
 Baseline, rejected candidates, and diagnostic probes keep the extracted trace

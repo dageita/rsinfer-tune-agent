@@ -13,7 +13,7 @@ from .gpu import GPUUnavailable
 from .knowledge import learn, retrieve
 from .measure import compare_kernel, compare_serving
 from .planner import METHODS, Planner, compact_profiles, config_rank, diagnose, scenario_feedback
-from .profile import compare_traces, marker_present, operator_weights, proves_engagement, shortlist
+from .profile import compare_traces, marker_present, operator_weights, paired_routes, proves_engagement, rematch_trace, shortlist
 from .profile_storage import compact_profile
 from .runner import ARCH, PortRangeExhausted
 from .source import git, normalize_trace_marker, validate_action
@@ -212,6 +212,27 @@ class Campaign:
         finally:
             compact_profile(out, keep_capture=keep_capture and complete)
 
+    def profile_sample(self, variant, case, patterns, out, label, *, keep_capture=False, diagnostic=False):
+        workload = self.cfg.workload(case)
+        receipt = None
+        if self.cfg.profile.objective_routing:
+            identity = canonical([variant.rev.commit, variant.flags, case, diagnostic])
+            key = hashlib.sha256(identity.encode()).hexdigest()
+            receipt = self.root / "profiles" / ".trace-cache" / f"{key}.json"
+            if receipt.is_file():
+                artifact = self.root / strict_json(receipt.read_bytes())["artifact"]
+                trace_path = artifact / "trace.json"
+                if trace_path.is_file():
+                    trace = rematch_trace(strict_json(trace_path.read_bytes()), patterns)
+                    self.event("profile-reuse", workload=case, message=f"{variant.name} | {artifact.relative_to(self.root)}")
+                    return trace, artifact
+
+        trace, artifact = self.runner.guarded(label, out, lambda folder: self.capture_profile(
+            variant, workload, patterns, folder, keep_capture=keep_capture, diagnostic=diagnostic))
+        if receipt and len(trace["devices"]) == self.cfg.gpu_count:
+            write_json(receipt, {"artifact": str(artifact.relative_to(self.root))})
+        return trace, artifact
+
     def collect(self, variant, label, workloads=None):
         if not self.cfg.profile.enabled:
             return {}
@@ -220,6 +241,10 @@ class Campaign:
         target = self.root / "profiles" / label
         keep_capture = any(label == f"after-{row['trial']}" and row["status"] == "promoted"
                            for row in self.state["records"])
+        if workloads is None and self.cfg.profile.objective_routing:
+            workloads = tuple(dict.fromkeys((self.cfg.policy.primary,
+                                             case_primary(self.cfg, short=True))))
+            self.event("profile-plan", message=f"{label} | objective and double-check: {', '.join(workloads)}")
         if workloads is None:
             workloads = self.cfg.profile.workloads
             if self.cfg.llm.phase_guidance:
@@ -247,8 +272,8 @@ class Campaign:
                        message=f"Nsight trace | requests={self.cfg.profile.requests} "
                                f"warm_requests={self.cfg.profile.warm_requests}")
             try:
-                trace, out = self.runner.guarded(f"{label}-{name}", target / name, lambda d:
-                    self.capture_profile(variant, self.cfg.workload(name), patterns, d, keep_capture=keep_capture))
+                trace, out = self.profile_sample(variant, name, patterns, target / name,
+                                                 f"{label}-{name}", keep_capture=keep_capture)
                 profiles[name] = {**trace, "artifact": str(out.relative_to(self.root))}
                 if len(trace["devices"]) != self.cfg.gpu_count:
                     self.event("profile-partial", message=f"{label}/{name}: missing GPU rank(s)")
@@ -422,12 +447,164 @@ class Campaign:
             review["measured"] = True
             self.save()
 
+    def kernel_search_context(self):
+        rows = []
+        for record in reversed([r for r in self.state["records"] if r["kind"] == "kernel"][-6:]):
+            item = {key: record[key] for key in ("trial", "action", "hypothesis", "failure_stage",
+                                                 "reason", "kernel_gain_pct", "benchmark_feedback") if key in record}
+            evidence = record.get("kernel_evidence")
+            if evidence:
+                path = self.root / evidence / "comparison.json"
+                if path.is_file():
+                    item["measured_kernel_comparison"] = strict_json(path.read_bytes())
+            if len(rows) < 2 and record.get("artifact"):
+                patch = self.root / record["artifact"] / "incremental.patch"
+                if patch.is_file():
+                    with patch.open(encoding="utf-8") as stream:
+                        item["previous_patch_excerpt"] = stream.read(3500)
+            rows.append(item)
+        return rows
+
+    def explore_objective_routes(self, choices, tasks, summary, reason):
+        if not (self.cfg.llm.phase_guidance and self.cfg.llm.allow_patches and self.planner.available):
+            return None
+        key = self.current.name
+        reviews = self.state.setdefault("objective_exploration", {}).setdefault(key, [])
+        routes = dict(list(choices.items())[:12]) if self.planner.calls + 1 < self.cfg.llm.max_calls else {}
+        declined = {"reason": reason}
+        if not routes and len(reviews) >= 2 and all(review["measured"] for review in reviews):
+            return None
+        tried = {review["id"] for review in reviews}
+        sources = {ident: self.sources.snippets(self.current.rev, tasks[route["task"]])
+                   for ident, route in list(routes.items())[:5] if route["task"] in tasks}
+        for step in range(4):
+            if reviews and not reviews[-1]["measured"]:
+                review = reviews[-1]
+                self.profiles.update(self.collect(self.current, f"objective-review-{key}-{len(reviews)}",
+                                                  [review["id"]]))
+                review["measured"] = True
+                self.save()
+            if not self.planner.available:
+                break
+            if self.planner.calls + 1 >= self.cfg.llm.max_calls:
+                break
+            workloads = self.workload_choices(
+                w for w in self.cfg.workloads
+                if w.id not in self.profiles and w.id not in tried) if len(reviews) < 2 and step < 3 else {}
+            try:
+                result = self.planner.search_kernel(
+                    routes, workloads, {**summary, "declined": declined, "editable_source": sources,
+                                        "supporting_traces": compact_profiles(self.profiles),
+                                        "recent": self.kernel_search_context()}, round_number=self.trials + 1)
+            except (TuneError, OSError) as exc:
+                declined = {"reason": str(exc)}
+                self.event("planner-fallback", message=f"kernel search: {exc}")
+                continue
+            self.event("kernel-search", message=f"{result['kind']} | {result.get('id', '')} | {result['reason']}")
+            if result["kind"] == "stop":
+                return None
+            if result["kind"] == "hypothesis":
+                ident = result["id"]
+                normalized = " ".join(result["reason"].lower().split())
+                if any(" ".join((row["action"].get("direction") or "").lower().split()) == normalized
+                       for row in self.state["records"] if row["kind"] == "kernel"):
+                    declined = {"reason": "Repeated hypothesis; propose a genuinely different mechanism"}
+                    continue
+                return ident, result["reason"]
+            tried.add(result["id"])
+            reviews.append({**result, "measured": False})
+            self.save()
+        return None
+
+    def objective_kernel_trial(self):
+        primary = self.cfg.policy.primary
+        verification = case_primary(self.cfg, short=True)
+        profiles = {case: self.profiles[case] for case in (primary, verification) if case in self.profiles}
+        if primary not in profiles or verification not in profiles:
+            self.event("kernel-stop", message="No complete trace pair for the serving objective and double-check")
+            return None
+
+        state = self.state
+        tasks = {t.id: t for t in self.cfg.tasks}
+        rows = operator_weights(profiles, self.current, self.cfg)
+        model_enabled = self.cfg.llm.allow_patches and self.planner.available
+        if self.cfg.engine == "rsinfer" and model_enabled:
+            rows.extend(observed_routes(self.current.rev, profiles, self.cfg, state["records"],
+                                        self.control.check, excluded_tasks=state["stopped"], limit=None).values())
+        floor = self.cfg.profile.min_headroom_pct
+        if self.cfg.policy.objective in ("output_throughput", "request_throughput"):
+            floor = max(floor, self.cfg.policy.min_gain_pct)
+        choices = {}
+        blocked = state.get("unusable_routes", {}).get(self.current.name, {})
+        for route in paired_routes(rows, primary, verification, floor):
+            task_id = route["task"]
+            if route_id(route) in blocked or task_id in state["stopped"]:
+                continue
+            task = tasks.get(task_id)
+            index = state["attempted"].get(task_id, 0)
+            if task and index >= task.max_attempts:
+                continue
+            manual = bool(task and index < len(task.manual_actions))
+            if manual or model_enabled:
+                choices[route_id(route)] = {**route, "task_focus": task.focus if task else "",
+                                            "attempt": index + 1 if task else route["attempt"],
+                                            "proposal_origin": "manual" if manual else "external_model"}
+        hotspot = profiles[primary]["devices"][profiles[primary]["representative_device"]]["top"][:3]
+        summary = {"objective": self.cfg.policy.objective, "primary_workload": primary,
+                   "acceptance_workload": verification, "headroom_floor_pct": floor,
+                   "optimization_goal": self.cfg.policy.optimization_goal,
+                   "profiles": compact_profiles(profiles),
+                   "recent": self.kernel_search_context()}
+        eligible = dict(list(choices.items())[:5])
+        selected = next(iter(eligible), None)
+        direction = None
+        search_reason = None if selected else "No eligible operator met the paired headroom target."
+        reviews = state.get("objective_exploration", {}).get(self.current.name, [])
+        if reviews and not reviews[-1]["measured"]:
+            search_reason = "Resume the pending exploration profile."
+        if (not search_reason and self.cfg.llm.phase_guidance and self.planner.available
+                and self.planner.calls + 1 < self.cfg.llm.max_calls):
+            try:
+                guidance = self.planner.guide(
+                    "kernel-direction", "Choose a route and a testable optimization for the throughput or latency goal. "
+                    "A route can support several different implementations. Do not repeat a rejected mechanism. "
+                    "Use the measured per-shape results and the weaker headroom estimate across both workloads.",
+                    eligible, summary, field="routes", round_number=self.trials + 1)
+                if guidance["routes"]:
+                    selected = guidance["routes"][0]
+                    direction = guidance["reason"]
+                else:
+                    search_reason = guidance["reason"]
+            except (TuneError, OSError) as exc:
+                self.event("planner-fallback", message=f"objective kernel direction: {exc}")
+        if search_reason:
+            self.event("kernel-search-needed", message=search_reason)
+            alternative = self.explore_objective_routes(choices, tasks, summary, search_reason)
+            if alternative is None:
+                self.event("kernel-stop", message=f"Direction search found no usable hypothesis "
+                           f"for {primary} and {verification} (headroom target {floor:.2f}%). "
+                           "Main observed kernels: " + "; ".join(
+                               f"{x['name'][:120]} ({x['share_pct']:.1f}%)" for x in hotspot))
+                return None
+            selected, direction = alternative
+        route = choices[selected]
+        discovered = route["task"] not in tasks
+        if not discovered:
+            state["attempted"][route["task"]] = route["attempt"]
+        self.event("kernel-direction", message=f"{selected} | paired headroom proxy "
+                   f"{route['paired_headroom_pct']:.2f}% | {direction or 'highest measured opportunity'}")
+        return self.new_trial("kernel", {"route": route, "attempt": route["attempt"],
+                                          "proposal_origin": route["proposal_origin"],
+                                          "discovered": discovered, "direction": direction})
+
     def kernel_trial(self):
         s = self.state
         if s["pending"]:
             return s["pending"]
         if self.cutoff():
             return None
+        if getattr(getattr(self.cfg, "profile", None), "objective_routing", False):
+            return self.objective_kernel_trial()
         tasks = {t.id: t for t in self.cfg.tasks}
         ranked = shortlist(self.profiles, self.current, self.cfg)
         if not ranked:
@@ -579,6 +756,8 @@ class Campaign:
                 "flags": self.current.flags, "route": pending["action"]["route"], "shape_weights": task.shapes,
                 "direction": pending["action"].get("direction"), "task_focus": task.focus,
                 "optimization_goal": self.cfg.policy.optimization_goal,
+                "gpu_marker_required": getattr(task, "gpu_marker_required", False),
+                "measured_kernel_feedback": self.kernel_search_context(),
                 "shape_spec": self.runner.specs.get(task.id, {}).get("data"),
                 "profiles": compact_profiles(self.profiles), "ncu_counters": counters,
                 "methods": METHODS["common"] + METHODS[arch], "knowledge": self.state["knowledge"],
@@ -615,6 +794,11 @@ class Campaign:
             marker = action["trace_marker"]
             if marker in {t.id for t in self.cfg.tasks} or marker in {e["marker"] for e in self.current.engagements}:
                 raise TuneError("trace marker already in use")
+            if getattr(task, "gpu_marker_required", False):
+                code = "\n".join(edit["new"] for edit in action["edits"])
+                entry = r"(?m)^\s*@(?:triton\.)?jit\b(?:(?!^\s*def\b)[\s\S]){0,1200}\bdef\s+\w*" + re.escape(marker) + r"\w*\s*\("
+                if not re.search(entry, code):
+                    raise TuneError("task requires the trace marker on a Triton GPU entrypoint; a Python wrapper is not dispatch evidence")
             edits = canonical(action["edits"]).replace(marker, "TUNE_MARKER")
             key = self.current.rev.commit + ":" + hashlib.sha256(edits.encode()).hexdigest()
             if key in self.state["actions_seen"]:
@@ -636,6 +820,23 @@ class Campaign:
         return result
 
     def engagement(self, candidate, route, task, marker, out):
+        if self.cfg.profile.objective_routing:
+            folder = out / "engagement"
+            verification = tuple(dict.fromkeys((route["case"], route.get("acceptance_case", route["case"]))))
+            patterns = {task.id: task.kernel_regex, marker: marker_pattern(marker)}
+            evidence = {}
+            for name in verification:
+                a, a_dir = self.profile_sample(self.current, name, patterns, folder / name / "a",
+                                               f"{candidate.name}-engagement-{name}-control")
+                b, b_dir = self.profile_sample(candidate, name, patterns, folder / name / "b",
+                                               f"{candidate.name}-engagement-{name}-candidate")
+                device = route.get("acceptance_device") if name == route.get("acceptance_case") else route["device"]
+                measured_route = {**route, "device": device or route["device"]}
+                if marker_present(a, marker) or not proves_engagement(a, b, measured_route, self.cfg):
+                    raise TuneError(f"{name}: new marker not uniquely active on the routed GPU")
+                evidence[name] = {"a": str(a_dir.relative_to(self.root)), "b": str(b_dir.relative_to(self.root))}
+            write_json(folder / "verification.json", evidence)
+            return str(folder.relative_to(self.root))
         case = self.cfg.workload(route["case"])
         patterns = {task.id: task.kernel_regex, marker: marker_pattern(marker)}
         def measure(folder):
@@ -650,6 +851,13 @@ class Campaign:
     def diagnose(self, candidate, pending, out, feedback):
         if not self.cfg.profile.enabled or not self.cfg.profile.diagnose_rejections:
             return None
+        if self.cfg.profile.objective_routing:
+            feedback = [row for row in feedback if row["gate_violation"] and any(
+                metric["worst_pair_pct"] < -self.cfg.policy.max_regression_pct[name]
+                for name, metric in row["metrics"].items())]
+            if not feedback:
+                self.event("trace-skipped", trial=pending["trial"], message="No measured material regression to diagnose")
+                return None
         target = next((row["case"] for row in feedback if row["gate_violation"]),
                       pending["action"].get("route", {}).get("case", self.cfg.policy.primary))
         if self.cfg.llm.phase_guidance:
@@ -668,7 +876,15 @@ class Campaign:
             return compare_traces(a, b)
         self.event("trace-diagnosis", trial=pending["trial"], workload=w.id)
         try:
-            result, folder = self.runner.guarded(f"{candidate.name}-critical-path", out / "diagnosis", capture)
+            if self.cfg.profile.objective_routing:
+                folder = out / "diagnosis"
+                a, _ = self.profile_sample(self.current, w.id, patterns, folder / "a",
+                                           f"{candidate.name}-diagnostic-control", diagnostic=True)
+                b, _ = self.profile_sample(candidate, w.id, patterns, folder / "b",
+                                           f"{candidate.name}-diagnostic-candidate", diagnostic=True)
+                result = compare_traces(a, b)
+            else:
+                result, folder = self.runner.guarded(f"{candidate.name}-critical-path", out / "diagnosis", capture)
         except (GPUUnavailable, PortRangeExhausted):
             raise
         except (TuneError, OSError) as error:
@@ -720,8 +936,11 @@ class Campaign:
                 failure_stage = "apply"
                 marker = action["trace_marker"]
                 rev = self.sources.attempt(trial, self.current.rev, action, task)
-                candidate = Variant(rev, self.current.flags, trial, self.current.engagements +
-                    ({"case": route["case"], "device": route["device"], "task": task.id, "marker": marker},))
+                dispatch_cases = dict.fromkeys((route["case"], route.get("acceptance_case", route["case"])))
+                candidate = Variant(rev, self.current.flags, trial, self.current.engagements + tuple(
+                    {"case": case, "device": (route.get("acceptance_device") or route["device"])
+                     if case == route.get("acceptance_case") else route["device"],
+                     "task": task.id, "marker": marker} for case in dispatch_cases))
                 (out / "incremental.patch").write_text(self.sources.patch(self.current.rev.commit, rev.commit))
                 if not discovered:
                     failure_stage = "kernel_measurement"
@@ -804,7 +1023,7 @@ class Campaign:
             self.state["actions_seen"].append(p["fingerprint"])
         self.state["records"].append(row)
         self.state["pending"] = None
-        if self.cfg.profile.reprofile_each_round or passed:
+        if passed or (self.cfg.profile.reprofile_each_round and not self.cfg.profile.objective_routing):
             self.state["next_profile"] = f"after-{trial}"
         self.save()
         self.restore_records()
@@ -823,8 +1042,7 @@ class Campaign:
             groups.setdefault(entry["case"], []).append(entry)
         for case, entries in groups.items():
             patterns = {e["marker"]: marker_pattern(e["marker"]) for e in entries}
-            trace, _ = self.runner.guarded(f"final-{case}-engagement", out / case, lambda d:
-                self.capture_profile(self.current, self.cfg.workload(case), patterns, d))
+            trace, _ = self.profile_sample(self.current, case, patterns, out / case, f"final-{case}-engagement")
             for e in entries:
                 devices = trace["devices"]
                 if (len(devices) != self.cfg.gpu_count or e["device"] not in devices or

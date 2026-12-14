@@ -1,0 +1,7 @@
+{
+  "decode_attention": {"rows": 16, "inputs": 4096, "outputs": 4096},
+  "decode_mlp_up": {"rows": 16, "inputs": 4096, "outputs": 12288},
+  "decode_mlp_down": {"rows": 16, "inputs": 12288, "outputs": 4096},
+  "prefill_mlp_up": {"rows": 128, "inputs": 4096, "outputs": 12288},
+  "small_with_bias": {"rows": 1, "inputs": 4096, "outputs": 4096, "bias": true}
+}

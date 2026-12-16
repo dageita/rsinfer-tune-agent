@@ -165,7 +165,7 @@ def kernel_sample(path, revision, task):
     return result
 
 
-def compare_kernel(block, task, max_noise_pct):
+def compare_kernel(block, task, max_noise_pct, *, unchanged=()):
     a1, b1, b2, a2 = block
     weights, violations, latencies = task.shapes, [], {}
     for shape in weights:
@@ -181,4 +181,10 @@ def compare_kernel(block, task, max_noise_pct):
     gain = 100 * (1 - math.exp(log_ratio / sum(weights.values())))
     if gain < task.min_gain_pct:
         violations.append(f"weighted operator latency gain {gain:.2f}% < {task.min_gain_pct:.2f}%")
-    return {"passed": not violations, "violations": violations, "gain_pct": gain, "shapes": latencies}
+    # Counterfactual only. Unselected shapes keep A latency at zero dispatch cost.
+    wins = [k for k, v in latencies.items() if k not in unchanged and v["worst_pair_pct"] > 0 and v["spread_pct"] <= max_noise_pct]
+    ratio = sum(weights[k] * math.log(latencies[k]["b_us"] / latencies[k]["a_us"]) for k in wins)
+    projected = 100 * (1 - math.exp(ratio / sum(weights.values())))
+    return {"passed": not violations, "violations": violations, "gain_pct": gain, "shapes": latencies,
+            "selective_dispatch_estimate": {"paired_wins": wins, "zero_overhead_gain_pct": projected,
+                                            "meets_kernel_floor": projected >= task.min_gain_pct}}

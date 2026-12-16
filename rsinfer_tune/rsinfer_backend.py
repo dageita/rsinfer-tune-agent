@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .control import Paused
 from .common import TuneError, canonical, obj, process, run, strict_json, tail, write_json
 from .config import all_cases
 from .evaluators.rsinfer_http import parse_prompts
@@ -460,9 +461,9 @@ class RSInferRunner(Runner):
         env = self.prepare(rev)
         self._clean(rev)
         if model_files(self.cfg.model_path) != self.model_files:
-            raise TuneError("model snapshot changed after preflight")
+            raise Paused("model snapshot changed after preflight")
         if model_files(self.settings.tokenizer_path or self.cfg.model_path) != self.tokenizer_files:
-            raise TuneError("tokenizer snapshot changed after preflight")
+            raise Paused("tokenizer snapshot changed after preflight")
         token = uuid.uuid4().hex
         session = EngineSession(out / "rsinfer-run", rev.path, {**env, "RSI_TUNE_ENGINE_TOKEN": token})
         argv = self._serving_argv(rev.path, session.run_dir, flags)
@@ -570,7 +571,7 @@ class RSInferRunner(Runner):
             if profile_warm:
                 argv += ["--tail-prompts"]
         if digest(self.bench_script) != self.engine_info["client_sha256"]:
-            raise TuneError("RSInfer bench client changed after preflight")
+            raise Paused("RSInfer bench client changed after preflight")
         write_json(out / "client.json", {"argv": list(map(str, argv)), "engine_identity": expected,
                                           "benchmark_source": anchor.commit})
         self._run(argv, anchor.path, {**env, "CUDA_VISIBLE_DEVICES": ""}, out / "bench.log", "bench")

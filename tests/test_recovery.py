@@ -176,6 +176,11 @@ class ServingRecoveryTest(unittest.TestCase):
             monitor.poll()
         self.assertEqual(monitor.state, "busy")
         self.assertEqual(monitor.unattributed, {"GPU-test": 1700})
+        from rsinfer_tune.gpu import Contaminated
+        stats.update(used_memory="0 MiB", processes=[])
+        monitor.poll()
+        with self.assertRaisesRegex(Contaminated, "1700.*123"):
+            monitor.check(0)
 
 
     def test_retiring_own_worker_allocation_preserves_measurement_epoch(self):

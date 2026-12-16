@@ -348,7 +348,10 @@ class Planner:
             '{"kind":"patch","hypothesis":"one testable claim",'
             '"trace_marker":"tune_uniqueid","edits":[{"path":"allowed path","old":"exact unique text",'
             '"new":"replacement"}]} or {"kind":"stop","hypothesis":"reason"}. '
-            + scope + "Preserve the numerical contract, model/dtype and serving API. "
+            + scope + "Before editing verify each changed API call against its exact signature and registration. "
+            "If absent from context request the definition. Never return an empty edits array. "
+            "Use stop when no evidence-backed patch is possible. "
+            "Preserve the numerical contract, model/dtype and serving API. "
             "Include every new import, feature flag, helper and launch target in the edits, unless already defined "
             "in the accepted source. The combined edits must define every new Python global they reference. "
             "Use launch and trace deltas to address one measured failure; derive any repair against the current "

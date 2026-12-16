@@ -132,6 +132,7 @@ class GPUSelection(unittest.TestCase):
 
     def test_invalid_gpu_options_fail_before_starting_a_run(self):
         for options, message in (
+            (["--gpu", "0", "--kernel-gpu", "0"], "duplicate GPU selectors"),
             (["--gpus", "1,2"], "needs exactly gpu_count=1"),
             (["--gpu", "2", "--gpu", "2"], "duplicate GPU selectors"),
             (["--gpu", ""], "expected an nvidia-smi GPU index or full UUID"),
@@ -140,6 +141,51 @@ class GPUSelection(unittest.TestCase):
                 self.assertEqual(main(["doctor", str(self.config), *options]), 1)
                 self.assertIn(message, err.getvalue())
         self.assertFalse((self.root / "runs").exists())
+
+    def test_team_isolation_and_alias(self):
+        from rsinfer_tune.team import attach_kernel_runner
+        from rsinfer_tune.workflow import Campaign
+        data = json.loads(self.config.read_text())
+        (self.root / "config.json").write_text("{}")
+        data.update(model_path=str(self.root), python=sys.executable, profile={"enabled": False},
+                    lock_dir=str(self.root / "locks"))
+        cfg = Config.parse(data, base_dir=self.root)
+        runner = RSInferRunner(cfg, ROOT, self.root)
+        worker = attach_kernel_runner(runner, "1")
+        c = Campaign.__new__(Campaign)
+        c.runner = runner
+        self.assertIs(c.kernel_worker, worker)
+        self.assertGreater(worker.port, runner.port + cfg.port_search_span)
+        def inventory(_argv, _cwd, _env, path, _timeout):
+            path.write_text("0, GPU-21ab, NVIDIA L20, 00000000:19:00.0, 46000, 999, 8.9\n"
+                            "1, GPU-22ab, NVIDIA L20, 00000000:01:00.0, 46000, 999, 8.9\n")
+        with mock.patch("rsinfer_tune.runner.platform.system", return_value="Linux"), \
+                mock.patch("rsinfer_tune.runner.shutil.which", return_value="fixture"), \
+                mock.patch.object(runner, "_run", side_effect=inventory), \
+                mock.patch("rsinfer_tune.runner.Monitor") as monitor, mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(TuneError, "same physical GPU"), runner.gpu_reservation(("0", "GPU-21ab")):
+                self.fail("alias was admitted")
+            with runner.gpu_reservation():
+                self.assertEqual(runner.env["CUDA_VISIBLE_DEVICES"], "GPU-21ab")
+                self.assertEqual(worker.env["CUDA_VISIBLE_DEVICES"], "GPU-22ab")
+                self.assertEqual(monitor.call_count, 2)
+                self.assertEqual(len(runner.gpus), 1)
+                self.assertEqual(len(worker.gpus), 1)
+                self.assertNotEqual(runner.root, worker.root)
+                roles = json.loads((self.root / "gpu_roles.json").read_text())
+            with runner.gpu_reservation((roles["serving"], roles["kernel"])):
+                self.assertEqual(worker.gpus[0]["uuid"], roles["kernel"])
+
+    def test_independent_review(self):
+        from rsinfer_tune.team import review_patch
+        planner = mock.Mock()
+        planner.guide.return_value = {"routes": ["repair"], "reason": "bad out argument"}
+        answer = review_patch(planner, {"source": {"a": "a", "b": "b"}}, {"edits": [{"path": "a"}]}, 3)
+        self.assertEqual(answer["decision"], "repair")
+        self.assertEqual(planner.guide.call_args.args[3]["source"], {"a": "a"})
+        planner.guide.return_value["routes"] = []
+        with self.assertRaises(TuneError):
+            review_patch(planner, {"source": {}}, {"edits": []}, 3)
 
     def test_multiple_cli_selectors_preserve_order(self):
         data = json.loads(self.config.read_text())

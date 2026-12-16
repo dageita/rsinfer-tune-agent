@@ -155,6 +155,7 @@ class Monitor:
         self.thread = threading.Thread(target=self._loop, name="sglang-gpu-monitor", daemon=True)
         self.epoch, self.clean, self.last = 0, 0, None
         self.last_busy_epoch = 0
+        self.last_busy_reason = ""
         self.recent_allocations = {}
         self.retiring = False
         self.state, self.blockers, self.unattributed = "starting", [], {}
@@ -259,6 +260,12 @@ class Monitor:
                         self.epoch += 1
                     if self.state == "busy":
                         self.last_busy_epoch = self.epoch
+                        observed = {uid: (stats.get("used_memory"), [p["pid"] for p in stats["processes"]])
+                                    for uid, stats in devices.items()}
+                        self.last_busy_reason = (
+                            f"busy epoch {self.epoch}, foreign PIDs={[p['pid'] for p in foreign]}, "
+                            f"unattributed MiB={unattributed}, total and visible PIDs={observed}, "
+                            f"retiring={self.retiring}")
                 data = {"state": self.state, "foreign": foreign, "unattributed_memory_mib": unattributed,
                         "retiring_allocations": draining, "error": error, "epoch": self.epoch,
                         "clean_polls": self.clean, "sampled_at": now(), "devices": devices}
@@ -313,7 +320,8 @@ class Monitor:
         with self.state_lock:
             if self.epoch != ticket or self.state not in ("clean", "draining") or not self._fresh():
                 raise Contaminated(
-                    f"GPU occupancy did not remain clean (epoch {ticket}→{self.epoch}, {self.state})",
+                    f"GPU occupancy did not remain clean (epoch {ticket}→{self.epoch}, {self.state})"
+                    + (f" | {self.last_busy_reason}" if self.last_busy_epoch > ticket else ""),
                     foreign_activity=self.last_busy_epoch > ticket)
 
     def barrier(self, ticket):

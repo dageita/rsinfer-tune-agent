@@ -223,7 +223,8 @@ def check_serving_patch(original, updated, name):
     if name == "engine/layers/activation/unit.py":
         for node in ast.walk(ast.parse(updated)):
             if (isinstance(node, ast.Call) and ast.unparse(node.func) == "self.catalog.call"
-                    and len(node.args) > 3 and isinstance(node.args[0], ast.Constant)
+                    and node.args and (len(node.args) > 3 or any(k.arg == "out" for k in node.keywords))
+                    and isinstance(node.args[0], ast.Constant)
                     and node.args[0].value == "act.silu_and_mul@1" and ast.get_source_segment(updated, node) not in original):
                 raise TuneError("act.silu_and_mul@1 dispatch takes shape and x only. Use an existing supported signature.")
 
@@ -415,7 +416,18 @@ class Sources:
             raise TuneError("trace marker must be introduced by the patch")
         for path, updated in changed.items():
             if path.suffix == ".py" and updated is not None:
-                validate_python_edit(originals[path], updated, str(path.relative_to(parent.path)))
+                rel = str(path.relative_to(parent.path))
+                if rel == "engine/layers/activation/unit.py":
+                    providers = [value for other, value in changed.items() if value
+                                 and str(other.relative_to(parent.path)).startswith("engine/kernels/")]
+                    if not providers:
+                        validate_python_edit(originals[path], updated, rel)
+                        if ("act.silu_and_mul_inplace@1" in updated and "act.silu_and_mul_inplace@1" not in originals[path]
+                                and not any("act.silu_and_mul_inplace@1" in unit.read_text()
+                                            for unit in (parent.path / "engine/kernels").glob("*/unit.py"))):
+                            raise TuneError("No registered act.silu_and_mul_inplace@1. Inspect the kernel catalog first.")
+                        continue
+                validate_python_edit(originals[path], updated, rel)
         return changed
 
     def apply(self, parent, name, raw, task):

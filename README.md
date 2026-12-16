@@ -12,7 +12,7 @@
   → 完整负载复验原始基线 → 交付补丁与配置，或返回原版
 ```
 
-[架构分析和上游契约](docs/rsinfer-integration.md) · [控制面设计](docs/control-plane-v2.md) · [旧 SGLang 兼容使用说明](docs/legacy-sglang.md)
+[按实测反馈调优与 AKA 接入](docs/adaptive-search-aka.md) · [架构分析和上游契约](docs/rsinfer-integration.md) · [控制面设计](docs/control-plane-v2.md) · [旧 SGLang 兼容使用说明](docs/legacy-sglang.md)
 
 ## Qwen3.5-9B / 单卡 L20 场景实验
 

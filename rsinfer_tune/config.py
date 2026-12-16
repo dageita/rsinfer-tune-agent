@@ -425,7 +425,6 @@ class Task:
     expected_speedup: float
     min_gain_pct: float
     max_shape_regression_pct: float
-    max_attempts: int
     ncu_command: tuple
     ncu_kernel_regex: str
     manual_actions: tuple
@@ -433,10 +432,11 @@ class Task:
     unit: str | None = None
     focus: str = ""
     gpu_marker_required: bool = False
+    priority: int = 0
 
     @classmethod
     def parse(cls, raw, base, engine="sglang", edit_scope="task"):
-        obj(raw, "kernel task", cls.__dataclass_fields__,
+        obj(raw, "kernel task", (*cls.__dataclass_fields__, "max_attempts"),  # ignored legacy key
             ("id", "kernel_regex", "files", "evaluator", "shapes"))
         repository = edit_scope == "repository"
         files = tuple(relative(x) if repository else editable(x, engine)
@@ -461,14 +461,14 @@ class Task:
                    _lim(raw.get("expected_speedup", 1.3), "expected_speedup", low=1.01),
                    _lim(raw.get("min_gain_pct", 3), "kernel min_gain_pct", low=0.001),
                    _lim(raw.get("max_shape_regression_pct", 3), "max_shape_regression_pct"),
-                   _int(raw.get("max_attempts", 2), "max_attempts", 1),
                    _argv(raw.get("ncu_command", []), "ncu_command", minimum=0),
                    _regex(raw.get("ncu_kernel_regex", regex), "ncu_kernel_regex"),
                    tuple(_p(base, x) for x in seq(raw.get("manual_actions", []), "manual_actions",
                                                    maximum=None)),
                    _p(base, raw["shape_spec"]) if "shape_spec" in raw else None, unit,
                    string(raw["focus"], "kernel task focus", 1000) if "focus" in raw else "",
-                   boolean(raw.get("gpu_marker_required", False), "kernel task gpu_marker_required"))
+                   boolean(raw.get("gpu_marker_required", False), "kernel task gpu_marker_required"),
+                   _int(raw.get("priority", 0), "task priority", 0))
 
 
 @dataclass(frozen=True)

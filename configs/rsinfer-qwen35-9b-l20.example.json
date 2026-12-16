@@ -124,8 +124,8 @@
       },
       "expected_speedup": 1.2,
       "min_gain_pct": 3,
-      "max_attempts": 3,
-      "focus": "The CUTLASS BF16 family is an aggregate profiling signal, not proof that every launch belongs to this wrapper. Optimize the pinned gemm.linear@1 projection for observed batch shapes. Keep BF16 input/output and bias semantics, preserve fallback outside optimized shapes, and prove the new CUDA marker and serving gain on search and double-check."
+      "priority": 100,
+      "focus": "P0: BF16 decode GEMM, verify real M/N/K and fallback attribution. P1: specialize tiling, weight layout and grouped projection at active callers. P2: fuse only if saved launches justify the floor. The CUTLASS BF16 family is an aggregate profiling signal, not proof that every launch belongs to this wrapper. Optimize the pinned gemm.linear@1 projection for observed batch shapes. Keep BF16 input/output and bias semantics, preserve fallback outside optimized shapes, and prove the new CUDA marker and serving gain on search and double-check."
     },
     {
       "id": "qwen35-gdn-packed-decode",
@@ -154,7 +154,7 @@
       "min_gain_pct": 3,
       "max_shape_regression_pct": 5,
       "expected_speedup": 1.25,
-      "max_attempts": 5
+      "priority": 20
     },
     {
       "id": "flashinfer-kv-index",

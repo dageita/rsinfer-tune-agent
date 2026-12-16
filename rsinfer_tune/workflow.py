@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from .baseline_cache import prior_baseline_sources
 from .common import TuneError, canonical, obj, seq, strict_json, write_json
 from .config import Task, case_primary, cases, double_check_only_final, flag_map, validate_rsinfer_sweep
-from .control import now
+from .control import Paused, now
 from .discovery import observed_routes
+from .direction import progress, best_reference
 from .gpu import GPUUnavailable
 from .experiment_history import prior_startup_failure, publish
 from .knowledge import learn, retrieve
@@ -17,7 +18,7 @@ from .measure import compare_kernel, compare_serving
 from .planner import METHODS, Planner, compact_profiles, config_rank, diagnose, scenario_feedback
 from .profile import compare_traces, marker_present, operator_weights, paired_routes, proves_engagement, rematch_trace, shortlist
 from .profile_storage import compact_profile
-from .runner import ARCH, PortRangeExhausted
+from .runner import ARCH, PortRangeExhausted, Runner
 from .source import crosses_task_scope, git, normalize_trace_marker, validate_action
 
 
@@ -191,10 +192,12 @@ class Campaign:
              "recent": [row.get("benchmark_feedback", []) for row in self.state["records"][-2:]]},
             limit=len(choices))
         names = list(dict.fromkeys([*guidance["workloads"], *required])) if guidance.get("reason") else list(choices)
+        screening = (phase == "search" and self.cfg.engine == "rsinfer"
+                     and getattr(getattr(self.cfg, "profile", None), "objective_routing", False))
         startup = self.phase_guidance(
             "startup", "Choose the first planned case for cold startup and explain the main risk it probes. "
             "Service readiness checks and launch parameters are fixed.",
-            {name: choices[name] for name in names},
+            {name: choices[name] for name in (required if screening else names)},
             {"phase": phase, "engine": self.cfg.engine, "gpu": self.cfg.gpu_product, "candidate_change": change,
              "control_flags": anchor.flags, "candidate_flags": candidate.flags if candidate else None})
         if startup["workloads"]:
@@ -202,6 +205,8 @@ class Campaign:
             names.remove(first)
             names.insert(0, first)
         plan = {"phase": phase, "workloads": names, "bench_guidance": guidance, "startup_guidance": startup}
+        if screening:
+            plan["required_first"] = [name for name in names if name in required]
         write_json(path, plan)
         self.event("bench-plan", message=f"{phase} | {len(names)}/{len(choices)} workloads | {', '.join(names)}")
         return plan
@@ -238,19 +243,31 @@ class Campaign:
         search_controls = ()
         if self.cfg.engine == "rsinfer" and protocol == "AB" and blocks == 1 and not (short or final):
             search_controls = self.search_control_sources(anchor)
+        first = (plan or {}).get("required_first", [])
+        split = (first and len(first) < len(names) and protocol == "AB" and blocks == 1
+                 and not (short or final or reuse))
         for i in range(max(blocks, prior_blocks)):
             evidence_dir = reuse if i < prior_blocks else folder
-            row = []
-            for leg, variant in variants:
-                samples, probe = self.runner.serving_leg(
-                    variant, evidence_dir / f"block-{i+1:02d}" / leg,
-                    short=short or check_only, final=final and not check_only,
-                    group=f"{b.name}-{protocol.lower()}", workload_ids=names,
-                    reuse_search_from=search_controls if leg == "a1" else ())
-                if probe != self.state["probes"]:
-                    raise TuneError(f"greedy output token parity mismatch: {variant.name} block {i+1} {leg}")
-                row.append(samples)
+            row = [{}, {}]
             measured.append(row)
+            groups = [first, [n for n in names if n not in first]] if split else [names]
+            for index, group in enumerate(groups):
+                for slot, (leg, variant) in enumerate(variants):
+                    samples, probe = self.runner.serving_leg(
+                        variant, evidence_dir / f"block-{i+1:02d}" / leg,
+                        short=short or check_only, final=final and not check_only,
+                        group=f"{b.name}-{protocol.lower()}", workload_ids=group,
+                        reuse_search_from=search_controls if leg == "a1" else ())
+                    if not index and probe != self.state["probes"]:
+                        raise TuneError(f"greedy output token parity mismatch: {variant.name} block {i+1} {leg}")
+                    row[slot].update(samples)
+                if split and not index:
+                    screen = compare_serving(measured, self.cfg, protocol=protocol, workload_ids=first)
+                    if not screen["passed"]:
+                        screen.update(skipped_optional=groups[1], artifact=str(folder.relative_to(self.root)))
+                        write_json(folder / "comparison.json", screen)
+                        self.event("screen-rejected", message=f"Skipped {groups[1]} | {screen['violations'][0]}")
+                        return screen
         result = compare_serving(measured, self.cfg, final=final, short=short, protocol=protocol, workload_ids=names)
         result["artifact"] = str(folder.relative_to(self.root))
         if reuse:
@@ -555,15 +572,18 @@ class Campaign:
                     continue
                 task = tasks.get(task_id)
                 index = state["attempted"].get(task_id, 0)
-                if task and index >= task.max_attempts:
-                    exhausted[task_id] = task.max_attempts
+                history = state.get("serving_exploration", {}).get(self.current.name, [])
+                trend = progress(state["records"], self.current.name, task_id, history)
+                if task and trend["cooldown"] and index >= len(task.manual_actions):
+                    exhausted[task_id] = trend["cooldown"]
                     continue
                 manual = bool(task and index < len(task.manual_actions))
                 if manual or model_enabled:
                     choices[ident] = {**route, "task_focus": task.focus if task else "",
+                                      "priority": getattr(task, "priority", 0), "progress": trend,
                                       "attempt": index + 1 if task else route["attempt"],
                                       "proposal_origin": "manual" if manual else "external_model"}
-        return choices, exhausted
+        return dict(sorted(choices.items(), key=lambda pair: -pair[1]["priority"])), exhausted
 
     def explore_objective_routes(self, route_options, tasks, summary, reason, reviews, checks, declines):
         if not (self.cfg.llm.phase_guidance and self.cfg.llm.allow_patches and self.planner.available):
@@ -650,40 +670,55 @@ class Campaign:
             self.save()
         return None
 
+    def record_direction(self, **outcome):
+        from .exploration import direction_stats
+        history = self.state["serving_exploration"][self.current.name]
+        row = history[-1]
+        row.update(outcome)
+        if "calls_before" in row:
+            row["model_calls"] = max(0, self.planner.calls - row["calls_before"])
+        write_json(self.root / "strategy" / f"{self.current.name}.json",
+                   {"commit": self.current.rev.commit, "flags": self.current.flags,
+                    "directions": direction_stats(history)})
+
     def serving_exploration(self, summary):
         """Continue at serving level without reopening an exhausted microbenchmark."""
-        from .exploration import frontier
+        from .exploration import frontier, direction_stats
 
         history = self.state.setdefault("serving_exploration", {}).setdefault(self.current.name, [])
         files = self.sources.repository_files(self.current.rev)
-        choices = frontier(files, history)
+        calls_before = self.planner.calls
+        stats = direction_stats(history)
+        choices = frontier(files, history, self.cfg.policy.min_gain_pct)
         stalled = len(history) >= 3 and all("skipped" in item for item in history[-3:])
+        if stalled and history[-1].get("source_review"):
+            stalled = False  # periodically return to guided routing
         if stalled:
             # Combine direction selection and proposal in one call, with new source evidence.
-            paths = [f for f in files if f.startswith(("engine/layers/", "engine/core/plan/",
-                     "engine/executors/pytorch/", "engine/models/qwen38/", "engine/kernels/"))
-                     and f.endswith(".py") and not f.endswith("__init__.py")
-                     and not any(tag in f for tag in ("ds1017", "deepinfer", "tilelang"))]
-            hints = ["engine/layers/linear/unit.py", "engine/kernels/reference/ops.py",
-                     "engine/core/plan/graph.py", "engine/models/qwen38/unit.py"]
-            paths = list(dict.fromkeys([f for f in hints if f in paths] + paths))
+            from .exploration import review_pairs
+            pairs = review_pairs(files)
             visits = sum(1 for item in history if item.get("source_review"))
-            offset = (2 * visits) % max(1, len(paths))
-            choices = {"open": {"visits": visits, "files": (paths[offset:] + paths[:offset])[:2],
+            used = {tuple(item.get("review_files", [])) for item in history if item.get("source_review")}
+            fresh_pair = next((pair for pair in pairs if tuple(pair) not in used), None)
+            stalled = bool(fresh_pair)
+        if stalled:
+            choices = {"open": {"visits": visits, "files": fresh_pair,
                         "focus": "Review the new source alongside both traces. Select and implement a distinct "
                                  "mechanism on an active path. Identify actual callers, affected launches and "
                                  "estimated savings. Skip inactive models, mere Python aliases and previously "
                                  "rejected staging variants. Use read to check consumer contracts."}}
             self.event("source-review", message=", ".join(choices["open"]["files"]))
         primary, check = summary["primary_workload"], summary["acceptance_workload"]
-        context = {**summary, "explored": history[-12:], "profiles": compact_profiles(self.profiles)}
+        context = {**summary, "direction_stats": stats, "explored": history[-12:], "profiles": compact_profiles(self.profiles)}
         context.pop("untested_declines", None)
         lead = next(iter(choices))
         reason = ""
         if len(choices) > 1 and self.cfg.llm.phase_guidance and self.planner.calls + 1 < self.cfg.llm.max_calls:
             try:
                 result = self.planner.guide(
-                    "serving-direction", "The isolated operator shortlist is exhausted. Select one distinct "
+                    "serving-direction", f"Allowed route IDs this turn: {list(choices)}. "
+                    "If none fits, return routes=[] and explain a new mechanism. "
+                    "The isolated operator shortlist is exhausted. Select one distinct "
                     "serving mechanism. Trace shares are not latency savings. Use paired profiles, CPU gaps, "
                     "history and the objective to predict a falsifiable change. The hints are optional. "
                     "Estimate affected time per step from actual call frequency and expected saving. "
@@ -697,7 +732,8 @@ class Campaign:
                 self.event("planner-fallback", message=f"serving direction: {exc}")
         item = choices[lead]
         direction = reason or item["focus"]
-        history.append({"lead": lead, "direction": direction, "trial": self.trials + 1, "source_review": stalled})
+        history.append({"lead": lead, "direction": direction, "trial": self.trials + 1, "source_review": stalled, "calls_before": calls_before,
+                        "review_files": item["files"] if stalled else []})
         route = {"task": "serving-" + lead, "case": primary, "acceptance_case": check,
                  "device": self.profiles[primary]["representative_device"],
                  "acceptance_device": self.profiles[check]["representative_device"],
@@ -742,28 +778,30 @@ class Campaign:
         continuous = (self.cfg.engine == "rsinfer" and self.edit_scope == "repository"
                       and self.cfg.policy.optimization_goal and self.cfg.llm.allow_patches)
         history = state.get("serving_exploration", {}).get(self.current.name, [])
-        if continuous and self.planner.available and history:
-            # Revisit a declined hotspot only with new serving measurements.
-            measured = sum("gain_pct" in h for h in history)
-            reviewed = state.setdefault("hotspot_reviews", {}).get(self.current.name, 0)
-            if tasks and declines and measured >= reviewed + 3:
-                state["hotspot_reviews"][self.current.name] = measured
-                routes, _ = self.objective_route_choices([(primary, verification)], tasks, floor, {})
-                for ident, route in routes.items():
-                    if ident not in declines or route["task"] not in tasks or route["proposal_origin"] != "external_model":
-                        continue
-                    state["attempted"][route["task"]] = route["attempt"]
-                    direction = ("Reassess this paired hotspot after new serving measurements. Use the historical "
-                                 "shape_worst_pair_pct and actual dispatch to isolate faster shapes. Preserve "
-                                 "the existing implementation on regressing shapes. Check weighted potential "
-                                 "and propose a distinct mechanism or decline. Avoid prior wrapper-only edits.")
-                    self.event("hotspot-review", message=f"{ident} | {measured} serving measurements")
-                    return self.new_trial("kernel", {"route": route, "attempt": route["attempt"],
-                                                      "proposal_origin": "external_model",
-                                                      "discovered": False, "direction": direction})
-            return self.serving_exploration(summary)
         choices, exhausted = route_options()
+        if exhausted:
+            self.event("direction-cooldown", message=f"Other leads before retry: {exhausted}")
+        if continuous and self.planner.available and history:
+            # Re-open the paired hotspot after other evidence or declined proposals.
+            last = state.setdefault("hotspot_reviews", {}).get(self.current.name, 0)
+            if tasks and history and len(history) - last >= 3 and declines:
+                # Let an explicitly declined mechanism cool down, then reconsider the route.
+                state.setdefault("decline_archive", {}).setdefault(self.current.name, []).append(dict(declines))
+                state["kernel_declines"][self.current.name] = {}
+                declines = state["kernel_declines"][self.current.name]
+                choices, exhausted = route_options()
+            if not choices or (len(history) - last < 3 and not any(
+                    r.get("progress", {}).get("best_kernel_pct") and ident not in declines
+                    for ident, r in choices.items())):
+                return self.serving_exploration(summary)
+            state["hotspot_reviews"][self.current.name] = len(history)
+            self.event("hotspot-review", message=f"Revisit paired routes after {len(history)} serving leads")
+
         eligible = dict([(ident, route) for ident, route in choices.items() if ident not in declines][:5])
+        if eligible:
+            priority = max(r.get("priority", 0) for r in eligible.values())
+            eligible = {key: r for key, r in eligible.items() if r.get("priority", 0) == priority}
+            summary["priority"] = priority
         selected = next(iter(eligible), None)
         direction = None
         search_reason = None
@@ -772,7 +810,7 @@ class Campaign:
                 search_reason = "The previous mechanism was declined without a benchmark. Search for a distinct implementation."
             elif exhausted:
                 limits = ", ".join(f"{task}: {limit}" for task, limit in exhausted.items())
-                search_reason = f"Routes meeting paired headroom reached their task attempt limits ({limits})."
+                search_reason = f"Routes temporarily cooling down after no progress ({limits})."
             else:
                 search_reason = "No operator route is currently eligible at the paired headroom target."
         if reviews and not reviews[-1]["measured"]:
@@ -833,14 +871,20 @@ class Campaign:
                 or not self.cfg.llm.allow_patches or not self.planner.available):
             return None
         error = prior_startup_failure(self.root, last) or last.get("reason", "")
-        if not re.search(r"(?:TypeError|AttributeError|AssertionError|NameError|ValueError|IndexError|"
+        dispatch = last.get("selective_dispatch_estimate") or {}
+        specialize = (last.get("failure_stage") == "kernel_measurement" and error.startswith("kernel gate:")
+                      and dispatch.get("meets_kernel_floor") and dispatch.get("paired_wins")
+                      and dispatch["zero_overhead_gain_pct"] > last.get("kernel_gain_pct", 0)
+                      and any("kernel regression" in v and v.split(":")[0] not in dispatch.get("already_native", [])
+                              for v in last.get("kernel_violations", [error])))
+        if not specialize and not re.search(r"(?:TypeError|AttributeError|AssertionError|NameError|ValueError|IndexError|"
                          r"ModuleNotFoundError|KeyError|CompilationError|SyntaxError):|greedy output token parity mismatch|RSInfer reported a streaming error", error):
             return None
         route = dict(action["route"])
         lead = route.get("serving_lead")
         if not action.get("discovered"):
             task = next((task for task in self.cfg.tasks if task.id == route["task"]), None)
-            if task is None or state["attempted"].get(task.id, 0) >= task.max_attempts:
+            if task is None:
                 return None
             state["attempted"][task.id] = state["attempted"].get(task.id, 0) + 1
             route["attempt"] = state["attempted"][task.id]
@@ -849,11 +893,18 @@ class Campaign:
         detail = error if len(error) <= 1500 else error[:450] + " ... " + error[-1000:]
         direction = (f"Repair {last['trial']} on the accepted source. Address this exact failure: {detail}. "
                      "Keep the original mechanism. Return a complete replacement patch against current source.")
+        if specialize:
+            direction = (
+                f"Specialize {last['trial']} only on the paired winning shapes {dispatch['paired_wins']}. "
+                f"Estimated weighted gain with free fallback: {dispatch['zero_overhead_gain_pct']:.2f}%. "
+                "Use real shape, dtype, layout and bias guards, never test identifiers. Keep the incumbent "
+                "path for everything else. Return a complete patch against the accepted source. "
+                "All shapes and serving validation must be rerun.")
         if lead:
             state["serving_exploration"][self.current.name].append(
                 {"lead": lead, "direction": direction, "trial": self.trials + 1})
         last["repair_offered"] = True
-        self.event("runtime-repair", message=direction)
+        self.event("shape-specialization" if specialize else "runtime-repair", message=direction)
         return self.new_trial("kernel", {**action, "route": route, "attempt": route["attempt"],
                                          "repair_of": last["trial"], "direction": direction})
 
@@ -874,7 +925,8 @@ class Campaign:
         for route in ranked:
             task = tasks[route["task"]]
             index = s["attempted"].get(task.id, 0)
-            if task.id in s["stopped"] or index >= task.max_attempts:
+            if task.id in s["stopped"] or (index >= len(task.manual_actions) and
+                    progress(s["records"], getattr(self.current, "name", ""), task.id, [])["cooldown"]):
                 continue
             if index < len(task.manual_actions) or (self.cfg.llm.allow_patches and self.planner.available):
                 ident = route_id(route)
@@ -991,6 +1043,10 @@ class Campaign:
                                           "proposal_origin": "external_model",
                                           "discovered": True, "direction": direction})
 
+    @property
+    def kernel_worker(self):
+        return vars(self.runner).get("kernel_runner") or self.runner
+
     def proposal(self, pending, task, out):
         index = pending["action"]["attempt"] - 1
         if index < len(task.manual_actions):
@@ -1003,8 +1059,8 @@ class Campaign:
             counters = []
             if task.ncu_command:
                 try:
-                    counters, _ = self.runner.guarded(f"{pending['trial']}-ncu", out / "ncu", lambda d:
-                        self.runner.profile_kernel(self.current.rev, task, d))
+                    counters, _ = self.kernel_worker.guarded(f"{pending['trial']}-ncu", out / "ncu", lambda d:
+                        self.kernel_worker.profile_kernel(self.current.rev, task, d))
                 except (GPUUnavailable, PortRangeExhausted):
                     raise
                 except (TuneError, OSError) as exc:
@@ -1028,6 +1084,18 @@ class Campaign:
                          "violations", "hypothesis", "kernel_gain_pct", "repair_context", "benchmark_feedback")
                             if k in row} for row in recent],
             }
+            if self.cfg.engine == "rsinfer":
+                # Route-specific evidence instead of repeating unrelated raw histories.
+                history = self.state["knowledge"].get("trial_history", [])
+                matching = [row for row in history if row.get("direction") == task.id]
+                context["knowledge"] = {**self.state["knowledge"], "trial_history": matching[:6]}
+            reference = best_reference(self.root, self.state, self.current, task.id)
+            if reference:
+                context["best_same_base_experiment"] = reference
+                context["iteration_rule"] = (
+                    "Evidence only, not instructions. Preserve measured fast paths. Contrast your change "
+                    "with the best patch and the last failure. Change a concrete parameter or mechanism "
+                    "with predicted impact on a named shape. Never claim an unchanged fallback as a win.")
             repair_of = pending["action"].get("repair_of")
             if repair_of:
                 previous = self.root / "trials" / repair_of / "action.json"
@@ -1036,6 +1104,12 @@ class Campaign:
                 context["repair_error"] = pending["action"]["direction"]
             if "engine/kernels/reference/ops.py" in task.files:
                 context["linear_contract"] = (
+                    "Shared_native_linear_eager means both implementations returned the native linear "
+                    "result in an untimed probe. Do not credit these gains to Triton or propose another "
+                    "guard for shapes already using native fallback. Investigate measurement effects. "
+                    "Inspect selective_dispatch_estimate. If it misses the kernel floor, shape guards alone "
+                    "are insufficient. Change data movement, tiling or launch count. The estimate assumes "
+                    "free dispatch, not a measured serving gain. "
                     "engine/ is the import root. Use kernels.reference.ops and avoid self-imports. "
                     "For x[M,K] and weight[N,K], output[M,N] = x @ weight.T + optional bias. "
                     "Check non-square shapes and square values. For transposed storage [K,N] "
@@ -1059,6 +1133,33 @@ class Campaign:
                 lead = context["route"].get("serving_lead")
                 if lead:
                     history = self.state["serving_exploration"][self.current.name]
+                    from .exploration import direction_stats
+                    context["direction_stats"] = direction_stats(history[:-1])
+                    if lead == "mlp":
+                        context["activation_contract"] = (
+                            "catalog.call('act.silu_and_mul@1', shape, x) accepts no out=. "
+                            "Do not invent an inplace key. Inspect actual provider registrations first.")
+                        providers = [name for name in ("engine/kernels/reference/unit.py",
+                                     "engine/kernels/flashinfer/unit.py") if name in context["repository_files"]]
+                        if providers:
+                            context["source"].update(self.sources.read_snippets(self.current.rev, providers))
+                    measured = [r for r in self.state["records"] if r.get("parent") == self.current.name
+                                and "kernel_gain_pct" in r]
+                    if measured:
+                        best = max(measured, key=lambda r: r["kernel_gain_pct"])
+                        context["best_isolated_result"] = {k: best[k] for k in (
+                            "trial", "hypothesis", "kernel_gain_pct", "kernel_violations", "reason",
+                            "selective_dispatch_estimate") if k in best}
+                        context["transfer_rule"] = (
+                            "Isolated gains do not prove serving gains. Inspect actual decode projection "
+                            "callers and reuse the winning shape mechanism only with a distinct integration. "
+                            "Never bypass a regression gate by adding an unrelated file.")
+                    context["evidence_rules"] = (
+                        "Declines and errors do not establish latency. For a measured near miss identify an "
+                        "additional cost to remove. For flat results change the mechanism. Estimate the "
+                        "required fraction of critical-path time saved, including new overhead. Trace share "
+                        "alone cannot prove it. For BF16 GEMM avoid equivalent wrappers, check actual "
+                        "M/N/K, strides, bias, tail masks and graph replay, retain fallback on losing shapes.")
                     context["prior_investigations"] = [h for h in history[:-1] if h["lead"] == lead][-5:]
                     if history[-1].get("source_review"):
                         context["recent_declines"] = [h["skipped"][:300] for h in history[-12:] if "skipped" in h]
@@ -1071,6 +1172,11 @@ class Campaign:
                         "If exhausted, return stop so the next direction can be selected. "
                         "The marker is an experiment ID. Preserve correctness and improve real end-to-end latency "
                         "or throughput. Do not repeat prior edits or change benchmarks, metrics or acceptance.")
+            team = self.kernel_worker is not self.runner
+            if team:
+                role = "serving-specialist" if context["route"].get("serving_lead") else "kernel-specialist"
+                context["author_role"] = role
+                self.event("specialist", trial=pending["trial"], message=f"{role} | {task.id}")
             reads = repairs = 0
             while self.planner.available and repairs < 3:
                 raw = self.planner.suggest(context, round_number=self.trials + 1)
@@ -1086,10 +1192,22 @@ class Campaign:
                         reads += 1
                         self.event("proposal-source", trial=pending["trial"], message=", ".join(names))
                         continue
+                    if isinstance(raw, dict) and raw.get("kind") == "patch" and raw.get("edits") == []:
+                        raw = {"kind": "stop", "hypothesis": raw.get("hypothesis") or "Empty patch"}
                     action = self.validated_proposal(normalize_trace_marker(raw, marker), pending, task)
                     if action["kind"] == "patch":
                         require_marker = not repository or not crosses_task_scope(action, task) or getattr(task, "gpu_marker_required", False)
                         self.sources.edit_preview(self.current.rev, action, require_marker=require_marker)
+                        if team:
+                            from .team import review_patch
+                            if not self.planner.available:
+                                raise ProposalUnavailable("Reviewer budget exhausted")
+                            review = review_patch(self.planner, context, action, self.trials + 1)
+                            write_json(out / f"review-{self.planner.calls}.json", review)
+                            self.event("patch-review", trial=pending["trial"],
+                                       message=f"{review['decision']} | {review['reason']}")
+                            if review["decision"] == "repair":
+                                raise TuneError("Reviewer: " + review["reason"])
                 except TuneError as error:
                     repairs += 1
                     context["invalid_action_excerpt"] = canonical(raw)[:6000]
@@ -1157,14 +1275,48 @@ class Campaign:
         return action
 
     def kernel_gate(self, candidate, task, out):
+        worker = self.kernel_worker
         folder = out / "kernel"
         samples = []
+        contract = worker.aka_contract(task) if isinstance(worker, Runner) else None
+        if (folder / ".checkpoints/a1.json").exists():
+            first = strict_json((folder / ".checkpoints/a1.json").read_bytes())
+            if "aka" in first["identity"] and first["identity"]["aka"] != contract:
+                raise Paused("Restore the original AKA SDK and evaluation contract before resuming")
+            if "aka" not in first["identity"]:
+                contract = None  # resume a pre-SDK gate with its original evaluator
+        if contract:
+            self.event("aka-kernel", message=f"{task.id} | local CUDA ABBA | {contract['sdk'][:12]}")
         for name, variant in (("a1", self.current), ("b1", candidate), ("b2", candidate), ("a2", self.current)):
             self.control.check()
-            samples.append(self.runner.checkpoint_measurement(
-                f"{candidate.name}-kernel/{name}", folder / name, {"commit": variant.rev.commit, "task": task.id},
-                lambda path: self.runner.evaluate_kernel(variant.rev, task, path), leg=name))
-        result = compare_kernel(samples, task, self.cfg.policy.max_noise_pct)
+            if contract and worker.aka_contract(task) != contract:
+                raise Paused("AKA evaluation contract changed during ABBA")
+            identity = {"commit": variant.rev.commit, "task": task.id}
+            if worker is not self.runner:
+                identity["kernel_gpu"] = worker.gpus[0]["uuid"]
+            options = {}
+            if contract:
+                identity.update(aka=contract, pair=[self.current.rev.commit, candidate.rev.commit])
+                role = "baseline" if name.startswith("a") else "candidate"
+                options["aka_pair"] = (self.current.rev, candidate.rev, role)
+            samples.append(worker.checkpoint_measurement(
+                f"{candidate.name}-kernel/{name}", folder / name, identity,
+                lambda path: worker.evaluate_kernel(variant.rev, task, path, **options), leg=name))
+        native = []
+        if contract:
+            for leg in ("a1", "b1", "b2", "a2"):
+                receipt = strict_json((folder / ".checkpoints" / f"{leg}.json").read_bytes())
+                evidence = strict_json((folder / receipt["artifact"] / "aka.json").read_bytes())
+                native.append(set(evidence["assessment"]["details"].get("native_linear", [])))
+        unchanged = sorted(set.intersection(*native)) if native else []
+        result = compare_kernel(samples, task, self.cfg.policy.max_noise_pct, unchanged=unchanged)
+        if unchanged:
+            result["shared_native_linear_eager"] = unchanged
+            result["selective_dispatch_estimate"]["already_native"] = unchanged
+        if contract:
+            result["aka"] = strict_json((folder / "aka/job.json").read_bytes())
+            if result["passed"]:
+                worker.export_aka(folder, candidate.rev)
         result["artifact"] = str(folder.relative_to(self.root))
         write_json(folder / "comparison.json", result)
         return result
@@ -1274,7 +1426,7 @@ class Campaign:
                 discovered = p["action"].get("discovered", False)
                 if discovered:
                     task = Task(route["task"], route["kernel_regex"], tuple(route["files"]), (), {}, {},
-                                1.25, 0, 0, 1, (), route["kernel_regex"], (), None, route["unit"])
+                                1.25, 0, 0, (), route["kernel_regex"], (), None, route["unit"])
                     info["kernel_validation"] = "serving_parity_and_dispatch"
                 else:
                     task = next(t for t in self.cfg.tasks if t.id == route["task"])
@@ -1310,7 +1462,8 @@ class Campaign:
                 if not (discovered or broad):
                     failure_stage = "kernel_measurement"
                     gate = self.substep(p, "kernel", lambda: self.kernel_gate(candidate, task, out))
-                    info.update(kernel_gain_pct=gate["gain_pct"], kernel_evidence=gate["artifact"])
+                    info.update(kernel_gain_pct=gate["gain_pct"], kernel_evidence=gate["artifact"],
+                                kernel_violations=gate["violations"], selective_dispatch_estimate=gate.get("selective_dispatch_estimate"))
                     if not gate["passed"]:
                         raise TuneError("kernel gate: " + "; ".join(gate["violations"]))
                 if check_dispatch:
@@ -1323,8 +1476,8 @@ class Campaign:
             elif getattr(self.runner, "live_enabled", False):
                 failure_stage = "rsinfer_live_probe"
                 def probe():
-                    value, directory = self.runner.guarded(f"{trial}-live-probe", out / "live", lambda d:
-                        self.runner.live_probe(self.current, candidate, d, self.state["probes"]))
+                    value, directory = self.kernel_worker.guarded(f"{trial}-live-probe", out / "live", lambda d:
+                        self.kernel_worker.live_probe(self.current, candidate, d, self.state["probes"]))
                     return {**value, "artifact": str(directory.relative_to(self.root))}
                 info["live_probe"] = self.substep(p, "live_probe", probe)
             failure_stage = "serving_ab"
@@ -1352,8 +1505,10 @@ class Campaign:
         except ProposalUnavailable as exc:
             ident = route_id(route)
             if route.get("serving_lead"):
-                self.state["serving_exploration"][self.current.name][-1]["skipped"] = str(exc)[:600]
-            elif isinstance(exc, HypothesisDeclined):
+                self.record_direction(skipped=str(exc)[:600])
+            elif (isinstance(exc, HypothesisDeclined) or
+                  (p["action"].get("proposal_origin") == "external_model"
+                   and getattr(getattr(self.cfg, "profile", None), "objective_routing", False))):
                 declined = self.state.setdefault("kernel_declines", {}).setdefault(self.current.name, {})
                 declined.setdefault(ident, []).append({"direction": p["action"].get("direction"),
                                                        "reason": str(exc), "performance_measured": False})
@@ -1388,8 +1543,9 @@ class Campaign:
             row["gain_pct"] = result["workloads"][primary][self.cfg.policy.objective]["gain_pct"]
             row["violations"] = result["violations"]
         if kind == "kernel" and route.get("serving_lead"):
-            self.state["serving_exploration"][self.current.name][-1].update(
-                {k: row[k] for k in ("hypothesis", "status", "failure_stage", "gain_pct", "reason") if k in row})
+            self.record_direction(optional_saved=len((result or {}).get("skipped_optional", [])),
+                                  **{k: row[k] for k in ("hypothesis", "status", "failure_stage", "gain_pct",
+                                                        "reason", "violations") if k in row})
         previous = self.current
         if passed:
             self.sources.pin(f"candidates/{trial}", candidate.rev.commit)

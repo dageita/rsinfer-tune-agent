@@ -201,6 +201,14 @@ def relevant(directory, product, engine, model, scope):
         key = (item["comparison_scope"], item["outcome"], item["direction"])
         diverse.setdefault(key, item)
     selected = list(diverse.values())[:14]
+    # Keep the strongest positive microbenchmark even after many newer rejections.
+    strongest = {}
+    for row in evidence:
+        if row["comparison_scope"] == "exact" and (row.get("kernel_gain_pct") or 0) > 0:
+            key = (row["direction"], row.get("parent_commit"), str(sorted(row.get("parent_flags", {}).items())))
+            if key not in strongest or row["kernel_gain_pct"] > strongest[key]["kernel_gain_pct"]:
+                strongest[key] = row
+    selected.extend(row for row in strongest.values() if row not in selected)
     # Reserve space for the dominant kernel even when serving experiments fill the history.
     for item in evidence:
         if item["outcome"] == "kernel_rejected" and item not in selected:

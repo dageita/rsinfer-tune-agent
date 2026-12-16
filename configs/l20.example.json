@@ -116,7 +116,7 @@
       ],
       "min_gain_pct": 3,
       "max_shape_regression_pct": 3,
-      "max_attempts": 3,
+      "priority": 0,
       "expected_speedup": 1.35,
       "manual_actions": [
         "actions/gqa-tile64-v0.5.8.json"

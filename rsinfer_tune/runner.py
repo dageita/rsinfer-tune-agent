@@ -17,7 +17,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 
 from .common import TuneError, canonical, http, obj, process, run, strict_json, tail, write_json
-from .control import Control, fresh, now
+from .control import Control, Paused, fresh, now
 from .gpu import ARCH, Contaminated, GPUUnavailable, Monitor, snapshot
 from .config import all_cases, case_primary, cases
 from .measure import kernel_sample, serving_sample
@@ -144,7 +144,7 @@ class Runner:
         while True:
             self.ticket = self.monitor.wait_clean(label)
             out = fresh(path)
-            evidence = {"group": label, "session": self.control.session, "started_at": now(),
+            evidence = {"gpu_uuids": [d["uuid"] for d in getattr(self, "gpus", [])], "group": label, "session": self.control.session, "started_at": now(),
                         "epoch": self.ticket, "state": "in_progress"}
             write_json(out / "evidence.json", evidence)
             self.control.event("measuring", group=label, leg=None, workload=None, message="", state="running")
@@ -232,10 +232,12 @@ class Runner:
                     and re.fullmatch(r"GPU-[0-9A-Fa-f-]+", dev["uuid"])
                     and dev["compute_cap"] == ARCH[self.cfg.gpu_product])
 
-        requested = pinned or self.cfg.gpus
+        partner = getattr(self, "kernel_runner", None)
+        needed = self.cfg.gpu_count + int(partner is not None)
+        requested = pinned or (self.cfg.gpus + partner.cfg.gpus if partner else self.cfg.gpus)
         if requested:
-            if len(requested) != self.cfg.gpu_count:
-                raise TuneError(f"expected {self.cfg.gpu_count} GPU selectors, got {len(requested)}")
+            if len(requested) != needed:
+                raise TuneError(f"expected {needed} GPU selectors, got {len(requested)}")
             pool = []
             for selector in requested:
                 dev = by_key.get(selector.lower()) if isinstance(selector, str) else None
@@ -250,8 +252,8 @@ class Runner:
                 pool.append(dev)
         else:
             pool = [dev for dev in self.inventory if eligible(dev)]
-            if len(pool) < self.cfg.gpu_count:
-                raise TuneError(f"not enough verified, visible {self.cfg.gpu_product} devices (need {self.cfg.gpu_count})")
+            if len(pool) < needed:
+                raise TuneError(f"not enough verified, visible {self.cfg.gpu_product} devices (need {needed})")
         if len({d["uuid"] for d in pool}) != len(pool):
             raise TuneError("two selectors resolved to the same physical GPU")
         if not requested:
@@ -278,24 +280,33 @@ class Runner:
                         continue
                     stack.enter_context(lock)
                     selected.append(dev)
-                    if len(selected) == self.cfg.gpu_count:
+                    if len(selected) == needed:
                         break
-                if len(selected) == self.cfg.gpu_count:
-                    self.gpus = selected
-                    uuids = [d["uuid"] for d in selected]
-                    self.env.update(CUDA_VISIBLE_DEVICES=",".join(uuids),
-                                    PATH=str(self.cfg.python.parent) + os.pathsep + self.env.get("PATH", os.defpath))
-                    write_json(self.root / "gpus.json", selected)
+                if len(selected) == needed:
+                    groups = [(self, selected)] if not partner else [(self, selected[:1]), (partner, selected[1:])]
+                    for worker, devices in groups:
+                        worker.inventory = self.inventory
+                        worker.smi = self.smi
+                        worker.gpus = devices
+                        ids = [d["uuid"] for d in devices]
+                        worker.env.update(CUDA_VISIBLE_DEVICES=",".join(ids),
+                                          PATH=str(worker.cfg.python.parent) + os.pathsep + worker.env.get("PATH", os.defpath))
+                        write_json(worker.root / "gpus.json", devices)
+                        worker.monitor = stack.enter_context(Monitor(worker.cfg.gpu_watch,
+                            lambda w=worker, u=ids: snapshot(w.smi, w.env, u, w.cfg.gpu_watch.query_timeout_s),
+                            worker.root / "gpu_status.json", worker.control))
                     label = ", ".join(f"{d['index']} ({d['uuid']})" for d in selected)
-                    self.control.event("gpu-reserved", gpu_uuids=uuids, state="running",
+                    self.control.event("gpu-reserved", gpu_uuids=[d["uuid"] for d in selected], state="running",
                                        message=f"nvidia-smi index and UUID: {label}")
-                    self.monitor = stack.enter_context(Monitor(self.cfg.gpu_watch,
-                        lambda: snapshot(self.smi, self.env, uuids, self.cfg.gpu_watch.query_timeout_s),
-                        self.root / "gpu_status.json", self.control))
+                    if partner:
+                        mapping = {"serving": selected[0]["uuid"], "kernel": selected[1]["uuid"]}
+                        write_json(self.root / "gpu_roles.json", mapping)
+                        self.control.event("gpu-roles", message=str(mapping))
                     try:
                         yield
                     finally:
-                        self.monitor = None
+                        for worker, _ in groups:
+                            worker.monitor = None
                     return
             if not waited:
                 self.control.event("waiting-gpu-lock", state="waiting_gpu", message="another tuning process holds a GPU lock")
@@ -491,7 +502,7 @@ class Runner:
     def check_input(self, path):
         frozen = self.frozen_inputs.get(path)
         if frozen is None or self.file_stamp(path) != {k: v for k, v in frozen.items() if k != "sha256"}:
-            raise TuneError(f"frozen experiment input was changed: {path}")
+            raise Paused(f"frozen experiment input was changed: {path}")
 
     @staticmethod
     def _available(port):
@@ -590,7 +601,7 @@ class Runner:
         out.mkdir(parents=True, exist_ok=True)
         env = self.prepare(rev)
         if model_files(self.cfg.model_path) != self.model_files:
-            raise TuneError("model snapshot files changed after preflight")
+            raise Paused("model snapshot files changed after preflight")
         self.check()
         self._clean(rev)
         argv = self.launch_argv(flags)
@@ -668,7 +679,7 @@ class Runner:
                      "--random-range-ratio", "1"]
         else:
             if digest(w.dataset, self.check) != self.dataset_digests[w.id]["sha256"]:
-                raise TuneError(f"{w.id}: dataset changed after preflight")
+                raise Paused(f"{w.id}: dataset changed after preflight")
             argv += ["--dataset-name", "sharegpt", "--dataset-path", str(w.dataset),
                      "--sharegpt-output-len", str(w.output_len)]
         write_json(out / "client.json", {"argv": argv, "revision": anchor.commit})
@@ -863,14 +874,42 @@ class Runner:
         write_json(out / "trace.json", trace)
         return trace
 
-    def evaluate_kernel(self, revision, task, out):
+    def aka_contract(self, task):
+        from .aka_worker import PIN, SDK
+        if (self.cfg.engine == "rsinfer" and len(self.gpus) == 1
+                and task.id == "qwen35-bf16-linear-projection"
+                and task.files == ("engine/kernels/reference/ops.py",)
+                and task.evaluator == ("{python}", "{project}/rsinfer_tune/evaluators/rsinfer_bf16_linear.py")
+                and task.id in self.specs and (SDK / "aka/__init__.py").is_file()):
+            worker = Path(__file__).with_name("aka_worker.py")
+            return {"sdk": PIN, "worker": digest(worker),
+                    "adapter": digest(worker.parent / "evaluators/aka_linear.py"),
+                    "shapes": self.specs[task.id]["sha256"]}
+
+    def export_aka(self, folder, revision):
+        receipt = strict_json((folder / ".checkpoints/b2.json").read_bytes())
+        evidence = folder / receipt["artifact"] / "aka.json"
+        self._run([self.cfg.python, "-I", Path(__file__).with_name("aka_worker.py"),
+                   "export", folder / "aka", evidence, revision.path],
+                  revision.path, self.prepare(revision), folder / "aka/export.log", "kernel")
+        self._clean(revision)
+
+    def evaluate_kernel(self, revision, task, out, *, aka_pair=None):
         out.mkdir(parents=True, exist_ok=True)
         env = self.prepare(revision)
         self.check()
         env.update(TUNE_RESULT_PATH=str(out / "kernel.json"), **self.task_env(revision, task))
         argv = self.expand(task.evaluator, revision, out)
         self.frozen_command(argv)
-        self._run(argv, revision.path, env, out / "evaluator.log", "kernel")
+        command = argv
+        if aka_pair:
+            anchor, candidate, role = aka_pair
+            self._clean(anchor)
+            self._clean(candidate)
+            command = [self.cfg.python, "-I", Path(__file__).with_name("aka_worker.py"),
+                       out.parent / "aka", anchor.path, candidate.path, out, role,
+                       max(1, int(self.cfg.timeouts["kernel"]))]
+        self._run(command, revision.path, env, out / "evaluator.log", "kernel")
         self.frozen_command(argv)
         self._clean(revision)
         return kernel_sample(out / "kernel.json", revision.commit, task)
@@ -905,6 +944,6 @@ class Runner:
         if task.id in self.specs:
             spec = self.specs[task.id]
             if digest(Path(spec["path"])) != spec["sha256"]:
-                raise TuneError(f"frozen shape contract changed: {task.id}")
+                raise Paused(f"frozen shape contract changed: {task.id}")
             env["TUNE_SHAPE_SPEC"] = spec["path"]
         return env

@@ -68,10 +68,12 @@ def community_refresh(cfg, root):
 
 def execute(args):
     resumed = args.mode == "resume"
+    kernel_gpu = getattr(args, "kernel_gpu", None)
     default_engine = getattr(args, "default_engine", None)
     if resumed:
         root = args.run_dir.resolve()
         meta = strict_json((root / "run_meta.json").read_bytes())
+        kernel_gpu = meta.get("kernel_gpu")
         origin = root / "input_config.json"
         raw = origin.read_bytes()
         if (meta.get("format") != Campaign.VERSION or meta.get("kind") != "run"
@@ -100,13 +102,18 @@ def execute(args):
             # The effective selection must survive a pause before gpus.json is written.
             effective = {**config, "gpus": list(gpus), "gpu_count": cfg.gpu_count}
             raw = (json.dumps(effective, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        if kernel_gpu is not None:
+            kernel_gpu = gpu_selectors([kernel_gpu])[0]
+            if cfg.engine != "rsinfer" or cfg.gpu_count != 1 or len(cfg.gpus) != 1:
+                raise TuneError("--kernel-gpu requires single-GPU RSInfer and an explicit --gpu")
+            gpu_selectors([*cfg.gpus, kernel_gpu])
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         root = Path(tempfile.mkdtemp(prefix=f"{args.mode}-{cfg.gpu_product}-{stamp}-", dir=cfg.output_dir))
         (root / "input_config.json").write_bytes(raw)
         write_json(root / "run_meta.json", {"format": Campaign.VERSION, "kind": args.mode,
             "config_directory": str(origin.parent), "config_sha256": hashlib.sha256(raw).hexdigest(),
-            "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product,
+            "kernel_gpu": kernel_gpu, "engine_sha256": engine_fingerprint(), "gpu_product": cfg.gpu_product,
             "engine": cfg.engine, "source_commit": cfg.source_commit})
     if default_engine and cfg.engine != default_engine:
         raise TuneError(f"use a configuration explicitly setting engine={default_engine}")
@@ -123,6 +130,10 @@ def execute(args):
             runner = RSInferRunner(cfg, project, root, control)
         else:
             runner = Runner(cfg, project, root, control)
+        partner = None
+        if kernel_gpu is not None:
+            from .team import attach_kernel_runner
+            partner = attach_kernel_runner(runner, kernel_gpu)
         sources = None
         try:
             if cfg.profile.retention_days and args.mode != "doctor":
@@ -162,13 +173,20 @@ def execute(args):
                 write_json(root / "model_check.json", proof)
                 control.event("model-ready", message="external model API admitted before reserving GPU")
             pinned = ()
-            if resumed and (root / "gpus.json").is_file():
+            if resumed and partner and (root / "gpu_roles.json").is_file():
+                roles = strict_json((root / "gpu_roles.json").read_bytes())
+                pinned = (roles["serving"], roles["kernel"])
+            elif resumed and not partner and (root / "gpus.json").is_file():
                 pinned = tuple(d["uuid"] for d in strict_json((root / "gpus.json").read_bytes()))
             with runner.gpu_reservation(pinned):
                 try:
                     control.check()
                     sources = Sources(cfg, root, check=control.check)
                     sig, out = runner.guarded("preflight", root / "preflight", lambda d: runner.doctor(sources.base, d))
+                    if partner:
+                        aux, _ = partner.guarded("kernel-preflight", partner.root / "preflight",
+                                                 lambda d: partner.doctor(sources.base, d))
+                        sig["kernel_gpus"] = aux["gpus"]
                     write_json(root / "doctor.json", {"commit": sources.base.commit, "gpus": sig["gpus"],
                                                      "preflight_dir": str(out)})
                     if args.mode != "doctor":
@@ -345,6 +363,8 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
                                  help="additionally authorize model-authored code as root; "
                                       "only use in an isolated, disposable GPU container")
         if mode in ("doctor", "run"):
+            command.add_argument("--kernel-gpu", metavar="INDEX_OR_UUID",
+                                 help="reserve a distinct GPU for RSInfer kernels and live probes")
             command.add_argument("--gpu", "--gpus", dest="gpu_selectors", action="append",
                                  metavar="INDEX_OR_UUID[,..]",
                                  help="override configured gpus with nvidia-smi indices or full GPU UUIDs; "

@@ -9,6 +9,9 @@ from pathlib import Path
 from .common import TuneError, strict_json
 
 
+IDLE_RUN_STATES = {"completed", "failed", "paused"}
+
+
 def capture_file(name):
     return name.startswith("capture") and name.endswith(".nsys-rep")
 
@@ -51,22 +54,33 @@ def prune_profiles(runs, older_than_days, *, apply=False):
         raise TuneError("prune-profiles requires an existing runs directory and at least one day")
     cutoff = time.time() - older_than_days * 86400
     result = {"applied": apply, "older_than_days": older_than_days, "files": 0, "bytes": 0,
-              "runs": {}, "skipped_active_or_incomplete": []}
+              "runs": {}, "skipped_active_or_incomplete": [], "skip_reasons": {}}
+
+    def skip(run, reason):
+        result["skipped_active_or_incomplete"].append(str(run))
+        result["skip_reasons"][str(run)] = reason
+
     for run in sorted(runs.glob("run-*")):
         if run.is_symlink() or not (run / "run_meta.json").is_file():
             continue
         lock = run / ".run.lock"
         if lock.is_symlink() or not lock.is_file():
+            skip(run, "no verifiable run lock")
             continue
         with lock.open("r") as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                result["skipped_active_or_incomplete"].append(str(run))
+                skip(run, "run lock is held")
                 continue
             status_path = run / "status.json"
-            if not status_path.is_file() or strict_json(status_path.read_bytes()).get("state") != "completed":
-                result["skipped_active_or_incomplete"].append(str(run))
+            try:
+                status = strict_json(status_path.read_bytes()) if not status_path.is_symlink() else None
+                state = status.get("state") if isinstance(status, dict) else None
+            except (OSError, TuneError):
+                state = None
+            if not isinstance(state, str) or state not in IDLE_RUN_STATES:
+                skip(run, f"run state is {state!r}" if isinstance(state, str) else "run state is unavailable")
                 continue
             counts = {"files": 0, "bytes": 0}
             for scope in profile_directories(run):

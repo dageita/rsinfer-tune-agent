@@ -74,6 +74,8 @@ class ScenarioContract(unittest.TestCase):
             write_json(dataset, source_rows(100))
             raw = strict_json((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_bytes())
             raw.update(python=sys.executable, model_path="model", output_dir="runs", tasks=[])
+            raw["policy"].pop("primary", None)
+            raw["profile"].pop("workloads", None)
             raw["scenario_matrix"] = {"scenarios": ["qa", "text-generation"],
                                       "concurrencies": [1, 2], "requests": [10, 12]}
             tmpl = root / "source.json"
@@ -266,6 +268,18 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             stopped = [{**tried[0], "reason": "planner stopped route: no viable optimization"}]
             self.assertEqual(observed_routes(rev, profiles, cfg, stopped, lambda: None), {})
 
+    def test_trial_budget_accepts_large_integers_and_keeps_defaults(self):
+        from rsinfer_tune.config import Policy
+        for budget in (1000, 1000000):
+            policy = Policy.parse({"max_trials": budget}, ["qa"])
+            self.assertEqual(policy.max_trials, budget)
+            self.assertEqual(policy.patience, budget)
+            self.assertEqual(policy.config_trials, 4)
+        self.assertEqual(Policy.parse({}, ["qa"]).max_trials, 8)
+        for invalid in (0, -1, True, 1.5):
+            with self.assertRaises(TuneError):
+                Policy.parse({"max_trials": invalid}, ["qa"])
+
     def test_goal_does_not_stop_for_patience_but_honors_max_trials(self):
         from rsinfer_tune.workflow import Campaign
 
@@ -294,7 +308,9 @@ class CustomScenarioMatrixTest(unittest.TestCase):
                 {"workloads": ["qa-c40"], "reason": "Stress scheduling"},
                 {"workloads": ["qa-c6"], "reason": "Check startup with the primary case"},
             ])
-            a, b = SimpleNamespace(name="original", flags={}), SimpleNamespace(name="candidate", flags={})
+            a = SimpleNamespace(name="original", flags={}, rev=SimpleNamespace(commit="base"))
+            b = SimpleNamespace(name="candidate", flags={}, rev=SimpleNamespace(commit="candidate"))
+            c.original = a
             def serving(variant, out, **kwargs):
                 row = {**{k: 100 for k in METRICS}, "completed": 80,
                        "total_input_tokens": 80 * workloads[0].input_len, "total_output_tokens": 640}
@@ -306,6 +322,13 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             self.assertEqual(list(result["workloads"]), ["qa-c6", "qa-c40"])
             self.assertEqual([call.kwargs["workload_ids"] for call in c.runner.serving_leg.call_args_list],
                              [["qa-c6", "qa-c40"]] * 2)
+            first, second = c.runner.serving_leg.call_args_list
+            self.assertEqual(first.kwargs["reuse_search_from"], [c.root / "baseline"])
+            self.assertEqual(second.kwargs["reuse_search_from"], ())
+            c.state["records"] = [{"artifact": "trials/t001-kernel", "status": "promoted",
+                                   "parent_commit": a.rev.commit, "parent_flags": a.flags,
+                                   "commit": b.rev.commit, "flags": b.flags}]
+            self.assertEqual(c.search_control_sources(b), [c.root / "trials/t001-kernel/ab/block-01/b1"])
             self.assertEqual(c.bench_plan(c.root / "ab", a, b)["workloads"], ["qa-c6", "qa-c40"])
             self.assertEqual(c.phase_guidance.call_count, 2)
             with self.assertRaisesRegex(TuneError, "selected workload plan"):
@@ -332,6 +355,89 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             self.assertIsNone(c.state["pending"])
             self.assertEqual(c.state["attempted"]["gdn"], 0)
             self.assertIn("gdn/qa-c40/0", c.state["unusable_routes"]["original"])
+
+    def test_unmeasured_model_stop_preserves_route_and_refreshes_after_paired_capture(self):
+        from rsinfer_tune.workflow import Campaign, Variant
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+            task = SimpleNamespace(id="gemm", max_attempts=3, manual_actions=(), focus="GEMM")
+            other_task = SimpleNamespace(id="prefill", max_attempts=3, manual_actions=(), focus="Prefill hotspot")
+            workloads = {
+                name: Workload.parse({"id": name, "requests": 80, "concurrency": int(name.rsplit("c", 1)[1]),
+                                      "output_len": 8, "role": "prefill" if "document" in name else "decode"},
+                                     ROOT, "rsinfer")
+                for name in ("qa-c40", "qa-c6", "check-qa-c40", "check-qa-c6", "document-c40", "check-document-c40")
+            }
+            c.cfg = SimpleNamespace(
+                tasks=(task, other_task), engine="rsinfer", gpu_product="L20",
+                workloads=tuple(workloads[k] for k in ("qa-c40", "qa-c6", "document-c40")),
+                double_check_workloads=tuple(workloads[k] for k in ("check-qa-c40", "check-qa-c6", "check-document-c40")),
+                double_check_primary="check-qa-c40",
+                profile=SimpleNamespace(objective_routing=True, min_headroom_pct=0.5),
+                llm=SimpleNamespace(phase_guidance=True, allow_patches=True, max_calls=100),
+                policy=SimpleNamespace(primary="qa-c40", objective="output_throughput", min_gain_pct=2,
+                                       max_trials=100, optimization_goal="Raise GEMM throughput"))
+            profile = {"representative_device": "0", "devices": {"0": {"top": []}}}
+            c.state = {"profiles": {k: profile for k in ("qa-c40", "check-qa-c40")},
+                       "stopped": [], "attempted": {"gemm": 1}, "records": []}
+            c.sources, c.control, c.event, c.save = (mock.Mock() for _ in range(4))
+            route = {"task": "gemm", "case": "qa-c40", "device": "0"}
+            pending = {"trial": "t001-kernel", "kind": "kernel", "parent": c.describe(c.current),
+                       "action": {"route": route, "direction": "Replace the CUTLASS symbol",
+                                  "proposal_origin": "external_model"}, "steps": {}}
+            c.state["pending"] = pending
+            c.proposal = mock.Mock(return_value={"kind": "stop", "hypothesis": "The library symbol is external"})
+            c.run_trial(pending)
+            self.assertEqual(c.state["stopped"], [])
+            self.assertEqual(c.state["attempted"]["gemm"], 0)
+            self.assertEqual(c.trials, 0)
+            self.assertIsNone(c.state["pending"])
+
+            c.collect = mock.Mock(return_value={k: profile for k in ("qa-c6", "check-qa-c6")})
+            c.planner = mock.Mock(available=True, calls=5)
+            c.planner.search_kernel.side_effect = [
+                {"kind": "stop", "reason": "No alternate launch inferred from C40"},
+                {"kind": "hypothesis", "id": "gemm/qa-c6/0", "reason": "Specialize the observed small-M shapes"},
+            ]
+
+            def weights(profiles, *_):
+                return [{"task": "prefill" if "document" in case else "gemm", "case": case,
+                         "device": "0", "headroom_proxy_pct": 18} for case in profiles]
+
+            with mock.patch("rsinfer_tune.workflow.operator_weights", side_effect=weights), \
+                 mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}), \
+                 mock.patch("rsinfer_tune.workflow.observed_routes", return_value={}):
+                candidate = c.objective_kernel_trial()
+            first, second = c.planner.search_kernel.call_args_list
+            self.assertIn("gemm/qa-c40/0", first.args[0])
+            self.assertFalse(first.args[2]["untested_declines"]["gemm/qa-c40/0"][0]["performance_measured"])
+            self.assertIn("gemm/qa-c6/0", second.args[0])
+            c.collect.assert_called_once_with(c.current, "objective-review-original-1", ["qa-c6", "check-qa-c6"])
+            self.assertEqual(candidate["trial"], "t001-kernel")
+            self.assertEqual(candidate["action"]["route"]["acceptance_case"], "check-qa-c6")
+            self.assertEqual(c.cfg.policy.primary, "qa-c40")
+
+            # Reproduce a second stop after the first alternate concurrency has been profiled.
+            c.state["pending"] = None
+            declines = c.state["kernel_declines"]["original"]["gemm/qa-c40/0"]
+            declines.append({"direction": "Fuse another module", "reason": "Outside the scope", "performance_measured": False})
+            c.collect.reset_mock()
+            c.collect.return_value = {k: profile for k in ("document-c40", "check-document-c40")}
+            c.planner.guide.return_value = {"routes": [], "reason": "No mechanism at the primary workload"}
+            c.planner.search_kernel.side_effect = [
+                {"kind": "stop", "reason": "The GEMM task is exhausted"},
+                {"kind": "stop", "reason": "Still no GEMM mechanism"},
+            ]
+            with mock.patch("rsinfer_tune.workflow.operator_weights", side_effect=weights), \
+                 mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}), \
+                 mock.patch("rsinfer_tune.workflow.observed_routes", return_value={}):
+                candidate = c.objective_kernel_trial()
+            c.collect.assert_called_once_with(c.current, "objective-review-original-2", ["document-c40", "check-document-c40"])
+            self.assertEqual(candidate["action"]["route"]["task"], "prefill")
+            self.assertEqual(c.trials, 0)
 
     def test_empty_direction_searches_a_distinct_hypothesis_after_material_failure(self):
         from rsinfer_tune.workflow import Campaign, Variant
@@ -378,6 +484,154 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             c.collect.assert_called_once_with(c.current, "objective-review-original-1", ["qa-c80"])
             self.assertEqual(c.planner.search_kernel.call_args.args[2]["recent"][0]
                              ["measured_kernel_comparison"]["shapes"]["bias"]["worst_pair_pct"], -9.42)
+
+    def test_exhausted_operator_continues_to_trial_budget_and_rotates_on_decline(self):
+        from rsinfer_tune.workflow import Campaign, Variant
+        from rsinfer_tune.exploration import LEADS
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+            c.cfg = SimpleNamespace(
+                tasks=(), engine="rsinfer", double_check_primary="check-qa",
+                profile=SimpleNamespace(min_headroom_pct=0.5, objective_routing=True),
+                llm=SimpleNamespace(edit_scope="repository", phase_guidance=True, allow_patches=True, max_calls=1000),
+                policy=SimpleNamespace(primary="qa", objective="output_throughput", min_gain_pct=2,
+                                       optimization_goal="Raise throughput", max_trials=100))
+            profile = {"representative_device": "0", "devices": {"0": {"top": []}}}
+            c.state = {"profiles": {"qa": profile, "check-qa": profile}, "pending": None, "knowledge": {},
+                       "records": [{"kind": "kernel", "action": {}} for _ in range(3)]}
+            c.sources, c.event, c.save = mock.Mock(), mock.Mock(), mock.Mock()
+            c.sources.repository_files.return_value = ["engine/" + paths[1] for paths in LEADS.values()]
+            c.planner = mock.Mock(available=True, calls=11)
+            c.planner.guide.return_value = {"routes": [], "reason": "nothing"}
+            c.objective_route_choices = mock.Mock(return_value=({}, {"gemm": 3}))
+            c.explore_objective_routes = mock.Mock(return_value=None)
+            c.proposal = mock.Mock(return_value={"kind": "stop", "hypothesis": "no useful patch"})
+            with mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}):
+                first = c.kernel_trial()
+                self.assertIs(c.kernel_trial(), first)
+                c.run_trial(first)
+                self.assertEqual(c.trials, 3)
+                for i in range(4, 101):
+                    p = c.kernel_trial()
+                    self.assertEqual(p["trial"], f"t{i:03d}-kernel")
+                    self.assertEqual(p["action"]["route"]["acceptance_case"], "check-qa")
+                    c.state["records"].append(p)
+                    c.state["pending"] = None
+                self.assertIsNone(c.kernel_trial())
+                history = c.state["serving_exploration"]["original"]
+                self.assertIn("skipped", history[0])
+                self.assertEqual({row["lead"] for row in history[:len(LEADS)]}, set(LEADS))
+                c.explore_objective_routes.assert_called_once()
+
+    def test_repository_patch_uses_both_serving_stages_for_a_cross_unit_change(self):
+        from rsinfer_tune.workflow import Campaign, Variant
+
+        with tempfile.TemporaryDirectory() as temp:
+            c = Campaign.__new__(Campaign)
+            c.root = Path(temp)
+            c.original = c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+            task = SimpleNamespace(id="gemm", files=("engine/kernels/reference/ops.py",),
+                                   unit="kernels.reference", gpu_marker_required=False)
+            c.cfg = SimpleNamespace(tasks=(task,), llm=SimpleNamespace(edit_scope="repository"),
+                                    policy=SimpleNamespace(primary="qa", objective="output_throughput",
+                                                           max_trials=10, blocks=1),
+                                    profile=SimpleNamespace(objective_routing=True, reprofile_each_round=False))
+            c.runner = SimpleNamespace(live_enabled=False)
+            c.sources, c.event, c.save, c.restore_records, c.publish_experience = (mock.Mock() for _ in range(5))
+            c.sources.attempt.return_value = SimpleNamespace(id="candidate", commit="candidate")
+            c.sources.patch.return_value = "cross-unit change"
+            c.kernel_gate, c.engagement = mock.Mock(), mock.Mock()
+            route = {"task": "gemm", "case": "qa", "device": "0", "acceptance_case": "check-qa"}
+            pending = {"trial": "t001-kernel", "kind": "kernel", "parent": c.describe(c.current),
+                       "action": {"route": route}, "steps": {}}
+            c.state = {"records": [], "pending": pending, "attempted": {"gemm": 1}, "stale": 0}
+            c.proposal = mock.Mock(return_value={
+                "kind": "patch", "hypothesis": "Fuse across the projection caller", "trace_marker": "tune_fused1",
+                "edits": [{"path": "engine/models/qwen38/unit.py", "old": "previous", "new": "fused"}],
+            })
+            outcome = {"artifact": "trials/evidence", "passed": True, "violations": [],
+                       "workloads": {"qa": {"output_throughput": {"gain_pct": 3}}}}
+            c.validation = mock.Mock(return_value=outcome)
+            with mock.patch("rsinfer_tune.workflow.scenario_feedback", return_value=[]):
+                c.run_trial(pending)
+            c.kernel_gate.assert_not_called()
+            c.engagement.assert_not_called()
+            self.assertEqual([call.kwargs.get("short", False) for call in c.validation.call_args_list], [False, True])
+            row, = c.state["records"]
+            self.assertEqual(row["kernel_validation"], "serving_ab_and_parity")
+            self.assertEqual(row["edited_files"], ["engine/models/qwen38/unit.py"])
+            self.assertEqual(row["status"], "promoted")
+
+    def test_linear_proposal_rejects_wrong_layout_and_invalid_triton_launch(self):
+        from rsinfer_tune.source import validate_python_edit
+
+        name = "engine/kernels/reference/ops.py"
+        layout = """def project(weight, cache):
+    wt = cache
+    if wt is None:
+        wt = weight.t().contiguous()
+    N = wt.shape[0]
+    return N
+"""
+        with self.assertRaisesRegex(TuneError, "axis 1"):
+            validate_python_edit("", layout, name)
+        validate_python_edit("", layout.replace("wt.shape[0]", "wt.shape[1]"), name)
+        with self.assertRaisesRegex(TuneError, "PYTHONPATH"):
+            validate_python_edit("", "from engine.kernels.reference import ops", name)
+        launch = "def gemm(): pass\ngemm[(1,)]()"
+        with self.assertRaisesRegex(TuneError, "plain function"):
+            validate_python_edit("", launch, name)
+        validate_python_edit("", "import triton\n@triton.jit\n" + launch, name)
+
+    def test_model_repairs_an_incomplete_patch_without_consuming_a_trial(self):
+        from copy import deepcopy
+        from rsinfer_tune.source import Sources
+        from rsinfer_tune.workflow import Campaign
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "kernel.py"
+            source = "def linear(x): return x"
+            path.write_text(source)
+            task = SimpleNamespace(id="gemm", files=("kernel.py",), manual_actions=(), ncu_command=(),
+                                   unit=None, shapes={}, focus="", gpu_marker_required=False)
+            c = Campaign.__new__(Campaign)
+            c.root = root
+            c.cfg = SimpleNamespace(gpu_product="L20", engine="rsinfer", tasks=(task,),
+                                    policy=SimpleNamespace(objective="output_throughput", optimization_goal=""))
+            c.current = SimpleNamespace(flags={}, engagements=(), rev=SimpleNamespace(path=root, commit="base"))
+            c.state = {"actions_seen": [], "knowledge": {}, "profiles": {}, "records": []}
+            c.runner = SimpleNamespace(specs={})
+            c.sources = Sources.__new__(Sources)
+            c.sources.snippets = mock.Mock(return_value={})
+            c.sources._file = mock.Mock(return_value=path)
+            c.event = mock.Mock()
+            contexts = []
+
+            def suggest(ctx, **kwargs):
+                contexts.append(deepcopy(ctx))
+                marker = ctx["required_trace_marker"]
+                helper = f"linear_impl_{marker}"
+                call = f"def linear(x):\n    return {helper}(x) if _HAS_TRITON else x"
+                edits = [{"path": path.name, "old": source, "new": call}]
+                if len(contexts) == 2:
+                    edits.append({"path": path.name, "old": call, "new":
+                                  f"_HAS_TRITON = True\n\ndef {helper}(x): return x\n\n{call}"})
+                return {"kind": "patch", "trace_marker": marker, "hypothesis": "Use a small-M tile", "edits": edits}
+
+            c.planner = SimpleNamespace(available=True, suggest=suggest)
+            pending = {"trial": "t003-kernel", "action": {"attempt": 1, "route": {}}}
+            with mock.patch("rsinfer_tune.workflow.compact_profiles", return_value={}):
+                action = c.proposal(pending, task, root)
+            self.assertEqual(c.trials, 0)
+            self.assertEqual(len(action["edits"]), 2)
+            self.assertIn("_HAS_TRITON", contexts[1]["repair_error"])
+            self.assertIn("linear_impl_", contexts[1]["repair_error"])
+            self.assertEqual(path.read_text(), source)
+            c.event.assert_called_once()
 
     def test_gpu_marker_task_rejects_python_wrapper_before_measurement(self):
         from rsinfer_tune.workflow import Campaign
@@ -459,6 +713,78 @@ class CustomScenarioMatrixTest(unittest.TestCase):
             related, rejected = relevant(knowledge, "L20", "rsinfer", "test", "different")
             self.assertEqual(related[0]["comparison_scope"], "related")
             self.assertEqual(rejected, [])
+
+    def test_serving_patch_contracts_and_legacy_startup_feedback(self):
+        from rsinfer_tune.experiment_history import prior_startup_failure
+        from rsinfer_tune.source import validate_python_edit
+
+        model = "engine/models/qwen38/unit.py"
+        bad = "def load(self, i):\n    v = self._views[i]\n    return v['weight']"
+        with self.assertRaisesRegex(TuneError, "Views"):
+            validate_python_edit("", bad, model)
+        validate_python_edit("", bad.replace("v[", "v.buffers()["), model)
+        paged = "engine/layers/attn/paged.py"
+        bad = "def prepare(m, lengths, rows):\n    total = sum(lengths)\n    m._layout_key = total"
+        with self.assertRaisesRegex(TuneError, "KV layout"):
+            validate_python_edit("", bad, paged)
+        validate_python_edit("", bad.replace("sum(lengths)", "tuple(rows), tuple(lengths)"), paged)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "trials/t002-kernel/ab/block-01/b1/qa/rsinfer-run/control/control.json"
+            write_json(path, {"result": {"diagnostics": [{"severity": "error", "code": "supervisor.unit_failed",
+                        "reason": "TypeError: Views at /tmp/snapshots/abc/engine/models/qwen38/unit.py:198"}]}})
+            row = {"reason": f"RSInfer failed to commit a loopback startup: {path}"}
+            self.assertIn("TypeError: Views at engine/models/qwen38/unit.py:198", prior_startup_failure(root, row))
+
+    def test_runtime_repair_is_bounded_and_survives_resume(self):
+        from rsinfer_tune.workflow import Campaign, Variant
+
+        c = Campaign.__new__(Campaign)
+        c.current = Variant(SimpleNamespace(id="base", commit="base"), {}, "original")
+        c.cfg = SimpleNamespace(engine="rsinfer", tasks=(), llm=SimpleNamespace(allow_patches=True),
+                                policy=SimpleNamespace(max_trials=3, optimization_goal="throughput"),
+                                profile=SimpleNamespace(objective_routing=True))
+        c.root, c.planner, c.event, c.save = Path("."), mock.Mock(available=True), mock.Mock(), mock.Mock()
+        c.objective_kernel_trial = mock.Mock(return_value=None)
+        row = {"trial": "t001-kernel", "kind": "kernel", "status": "rejected", "parent": "original",
+               "action": {"proposal_origin": "external_model", "discovered": True,
+                          "route": {"task": "serving-projection", "serving_lead": "projection", "attempt": 1}},
+               "reason": "kernel gate: latency regression"}
+        c.state = {"records": [row], "pending": None, "serving_exploration": {"original": []}}
+        self.assertIsNone(c.kernel_trial())
+        row["reason"] = "RSInfer startup aborted: TypeError: Views"
+        repair = c.kernel_trial()
+        self.assertEqual(repair["action"]["repair_of"], "t001-kernel")
+        self.assertIn("TypeError: Views", repair["action"]["direction"])
+        self.assertIs(c.kernel_trial(), repair)
+        c.state["pending"] = None
+        self.assertIsNone(c.kernel_trial())
+        c.state["records"].append({**row, "action": repair["action"], "repair_offered": False})
+        self.assertIsNone(c.kernel_trial())
+
+    def test_projection_direction_uses_actual_edit(self):
+        from rsinfer_tune.exploration import serving_mechanism
+
+        code = 'packed = torch.cat([w["in_proj_qkvz.weight"], w["in_proj_ba.weight"]])'
+        self.assertEqual(serving_mechanism([{"old": "pass", "new": code}])[0], "projection")
+        self.assertEqual(serving_mechanism([{"old": code, "new": code + "\npass"}]), (None, None))
+
+    def test_exhausted_leads_cool_down_then_reenter(self):
+        from rsinfer_tune.exploration import frontier, LEADS
+        files = ["engine/" + paths[1] for paths in LEADS.values()]
+        rejected = [{"lead": name, "skipped": "no evidence"} for name in LEADS] * 2
+        self.assertEqual(set(frontier(files, rejected)), {"open"})
+        self.assertIn("mlp", frontier(files, rejected + [{"lead": "open"}] * 24))
+
+    def test_serving_patch_rejects_broken_tensor_helpers(self):
+        from rsinfer_tune.source import validate_python_edit
+        path = "engine/layers/attn/paged.py"
+        helper = 'def fill() -> torch.Tensor:\n    """fill"""'
+        with self.assertRaisesRegex(TuneError, "returns None"):
+            validate_python_edit("", helper, path)
+        validate_python_edit("import torch", "import torch\n" + helper + "\n    return torch.zeros(1)", path)
+        with self.assertRaisesRegex(TuneError, "empty placeholder"):
+            validate_python_edit("import torch", "import torch\nx = torch.frombuffer(bytearray(0))", path)
 
     def test_shared_settings_and_phase_selection(self):
         from rsinfer_tune.config import cases

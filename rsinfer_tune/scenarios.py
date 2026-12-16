@@ -71,7 +71,7 @@ def configured_matrix(raw, base):
     if len(set(names)) != len(names):
         raise TuneError("duplicate scenario in scenario_matrix.scenarios")
     points = seq(raw["concurrencies"], "scenario_matrix.concurrencies",
-                 minimum=1, maximum=120 // len(names))
+                 minimum=1, maximum=None)
     if any(type(c) is not int or c < 1 for c in points):
         raise TuneError("scenario_matrix.concurrencies must contain positive integers")
     if len(set(points)) != len(points):
@@ -79,7 +79,7 @@ def configured_matrix(raw, base):
     requests = raw["requests"]
     if not isinstance(requests, list) or len(requests) != 2:
         raise TuneError("scenario_matrix.requests must be [search_requests, double_check_requests]")
-    if any(type(n) is not int or not 2 <= n <= 1_000_000 for n in requests):
+    if any(type(n) is not int or n < 2 for n in requests):
         raise TuneError("scenario_matrix.requests must contain two integer request counts >= 2")
     phases = ("search", "double_check")
     if min(requests) < max(points):

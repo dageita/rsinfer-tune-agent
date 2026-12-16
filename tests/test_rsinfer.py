@@ -11,9 +11,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from rsinfer_tune.baseline_cache import prior_baseline_sources
 from rsinfer_tune.cli import main
 from rsinfer_tune.common import TuneError, write_json
 from rsinfer_tune.config import Config
@@ -121,6 +123,8 @@ class GPUSelection(unittest.TestCase):
         self.config = self.root / "campaign.json"
         data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
         data.pop("scenario_matrix")
+        data["policy"]["primary"] = "probe"
+        data["profile"].update(workloads=["probe"], objective_routing=False)
         data.pop("benchmark_manifest", None)
         data["workloads"] = [{"id": "probe", "requests": 4, "concurrency": 1, "output_len": 4}]
         data.update(source_commit="a" * 40, output_dir="runs", gpus=[0], tasks=[], llm={"provider": "off"})
@@ -205,6 +209,8 @@ class RootModelCode(unittest.TestCase):
         self.config = self.root / "campaign.json"
         self.data = json.loads((ROOT / "configs/rsinfer-qwen35-9b-l20.example.json").read_text())
         self.data.pop("scenario_matrix")
+        self.data["policy"]["primary"] = "probe"
+        self.data["profile"].update(workloads=["probe"], objective_routing=False)
         self.data.pop("benchmark_manifest", None)
         self.data["policy"].pop("optimization_goal", None)
         self.data["workloads"] = [{"id": "probe", "requests": 4, "concurrency": 1, "output_len": 4}]
@@ -416,6 +422,17 @@ esac
         self.assertFalse((directory / candidate["ab"] / "block-01/b1/check-probe").exists())
         self.assertFalse((directory / candidate["double_check"] / "block-01/a2").exists())
         self.assertFalse((directory / candidate["aba"] / "block-01/b1/probe").exists())
+        cfg = Config.parse(json.loads((directory / "input_config.json").read_text()), base_dir=root)
+        signature = json.loads((directory / "checkpoint.json").read_text())["signature"]
+        next_run = directory.parent / "run-next"
+        matches = prior_baseline_sources(cfg, signature, next_run, {"probe"})
+        self.assertEqual(matches["probe"], [directory / "baseline"])
+        other_gpu = {**signature, "gpus": [{**signature["gpus"][0], "uuid": "GPU-different"}]}
+        self.assertEqual(prior_baseline_sources(cfg, other_gpu, next_run, {"probe"})["probe"], [])
+        changed_settings = replace(cfg, rsinfer=replace(cfg.rsinfer, max_rows=cfg.rsinfer.max_rows + 1))
+        self.assertEqual(prior_baseline_sources(changed_settings, signature, next_run, {"probe"})["probe"], [])
+        changed_requests = replace(cfg, workloads=(replace(cfg.workloads[0], requests=6),))
+        self.assertEqual(prior_baseline_sources(changed_requests, signature, next_run, {"probe"})["probe"], [])
         check_sample = json.loads((directory / candidate["aba"] / "block-01/b1/check-probe/sample.json").read_text())
         self.assertEqual(check_sample["completed"], 5)
         card_path = root / "runs/knowledge/branches/L20" / (directory.name + ".json")
@@ -428,7 +445,11 @@ esac
         self.assertNotEqual(candidate["live_probe"]["candidate_identity"], candidate["live_probe"]["base_identity"])
         block = directory / "trials/t001-config/ab/block-01"
         self.assertEqual(len(killed), 1)
-        self.assertTrue((block / "a1/.checkpoints/probe.json").is_file())
+        reused = json.loads((block / "a1/.checkpoints/probe.json").read_text())
+        self.assertEqual(reused["reused_from"], "baseline/.checkpoints/probe.json")
+        self.assertFalse((block / "a1/probe").exists())
+        double_control = directory / candidate["double_check"] / "block-01/a1"
+        self.assertTrue((double_control / "check-probe/sample.json").is_file())
         self.assertFalse((block / "a1/probe-retry-0002").exists())
         self.assertEqual(json.loads((block / "b1/probe/evidence.json").read_text())["state"], "interrupted")
         leg = json.loads((block / "b1/probe-retry-0002/sample.json").read_text())

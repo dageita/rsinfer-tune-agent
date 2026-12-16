@@ -45,7 +45,7 @@ def _p(base, value):
 
 
 def _argv(value, label, minimum=1):
-    args = tuple(string(x, label) for x in seq(value, label, minimum=minimum, maximum=48))
+    args = tuple(string(x, label) for x in seq(value, label, minimum=minimum, maximum=None))
     allowed = {"{python}", "{project}", "{worktree}", "{out}", "{base_url}", "{model}", "{config_dir}"}
     for arg in args:
         # Only interpolate whole argv elements or prefixes of paths; never call a shell.
@@ -95,15 +95,15 @@ def flag_map(value, label, *, mutable=False, engine="sglang"):
             if name in ("sched.overlap", "alloc.radix_cache"):
                 boolean(value_, name)
             elif name == "plan.graph_buckets":
-                items = seq(value_, name, maximum=128)
+                items = seq(value_, name, maximum=None)
                 for item in items:
-                    _int(item, name, 1, 1024)
+                    _int(item, name, 1)
                 if sorted(set(items)) != items:
                     raise TuneError("graph buckets must be unique and ascending")
             elif name == "sched.overlap_lead_s":
                 _lim(value_, name, high=10)
             else:
-                _int(value_, name, 1, 2**44 if name == "plan.graph_memory_bytes" else 2**20)
+                _int(value_, name, 1)
         return dict(value)
     for flag, setting in obj(value, label).items():
         if not re.fullmatch(r"--[a-z][a-z0-9-]*", flag) or flag in OWNED_FLAGS:
@@ -127,15 +127,15 @@ def validate_rsinfer_sweep(mapping, baseline, max_rows):
         raise TuneError("RSInfer sched.max_batch/graph buckets exceed rsinfer.max_rows")
 
 
-def _lim(value, label, *, low=0, high=100.0):
+def _lim(value, label, *, low=0, high=None):
     return float(number(value, label, low=low, high=high))
 
 
-def _int(value, label, low, high):
+def _int(value, label, low, high=None):
     return number(value, label, low=low, high=high, integer=True)
 
 
-def _metrics(value, label, low=0, high=1e12, *, metrics=OBJECTIVES):
+def _metrics(value, label, low=0, high=None, *, metrics=OBJECTIVES):
     return {k: _lim(v, f"{label}.{k}", low=low, high=high)
             for k, v in obj(value, label, metrics).items()}
 
@@ -146,7 +146,7 @@ def _distinct(values, label):
 
 
 def gpu_selectors(value, label="gpus"):
-    selectors = tuple(str(x) if type(x) is int else x for x in seq(value, label, maximum=16))
+    selectors = tuple(str(x) if type(x) is int else x for x in seq(value, label, maximum=None))
     for selector in selectors:
         if not isinstance(selector, str) or not re.fullmatch(r"[0-9]+|GPU-[0-9a-fA-F-]+", selector):
             raise TuneError(f"{label}: expected an nvidia-smi GPU index or full UUID, got {selector!r}")
@@ -174,7 +174,7 @@ class MLPerf:
         for command in (argv, short, profile):
             if command and any(not any(key in x for x in command) for key in ("{base_url}", "{out}")):
                 raise TuneError("MLPerf command must use {base_url} and {out}")
-        inputs = tuple(_p(base, p) for p in seq(raw["inputs"], "mlperf.inputs", minimum=1, maximum=40))
+        inputs = tuple(_p(base, p) for p in seq(raw["inputs"], "mlperf.inputs", minimum=1, maximum=None))
         _distinct(inputs, "MLPerf input")
         return cls(argv, scenario, inputs, short, profile)
 
@@ -212,19 +212,19 @@ class Workload:
             raise TuneError("exact_input_len requires RSInfer serving, prompts_path and an input_len in tokens")
         if mlperf is None:
             obj(raw, "serving workload", required=("requests", "concurrency", "output_len"))
-        requests = _int(raw.get("requests", 64), "requests", 2, 1_000_000)
+        requests = _int(raw.get("requests", 64), "requests", 2)
         rate = raw.get("rate", "inf")
         role = raw.get("role", "mixed")
         if role not in ("mixed", "prefill", "decode"):
             raise TuneError("workload role must be mixed/prefill/decode")
         return cls(slug(raw["id"]), role, requests,
                    _int(raw.get("concurrency", min(8, requests)), "concurrency", 1, requests),
-                   rate if rate == "inf" else _lim(rate, "request rate", low=0.001, high=1e6),
+                   rate if rate == "inf" else _lim(rate, "request rate", low=0.001),
                    _int(raw.get("seed", 42), "seed", 0, 2**32 - 1),
-                   _int(raw.get("input_len", 1024), "input_len", 1, 2**20),
-                   _int(raw.get("output_len", 128), "output_len", 2, 2**20),
+                   _int(raw.get("input_len", 1024), "input_len", 1),
+                   _int(raw.get("output_len", 128), "output_len", 2),
                    _p(base, raw["sharegpt_path"]) if "sharegpt_path" in raw else None,
-                   _int(raw.get("warmup", 8), "warmup", 1, 1024),
+                   _int(raw.get("warmup", 8), "warmup", 1),
                    boolean(raw.get("flush_cache", engine == "sglang"), "flush_cache"),
                    _metrics(raw.get("slo", {}), "slo", low=1e-6,
                             metrics=MLPERF_METRICS if mlperf else METRICS), mlperf,
@@ -255,19 +255,19 @@ class Policy:
         primary, metric = raw.get("primary", ids[0]), raw.get("objective", "output_throughput")
         if primary not in ids or metric not in tuple(OBJECTIVES):
             raise TuneError("policy primary or objective does not exist")
-        trials = _int(raw.get("max_trials", 8), "max_trials", 1, 100)
+        trials = _int(raw.get("max_trials", 8), "max_trials", 1)
         defaults = {k: 2.0 if sign == 1 else 3.0 for k, sign in OBJECTIVES.items()}
         return cls(primary, metric, _lim(raw.get("min_gain_pct", 1), "min_gain_pct", low=0.001),
                    {**defaults, **_metrics(raw.get("max_regression_pct", {}),
-                                          "max_regression_pct", high=100)},
-                   _metrics(raw.get("must_improve_pct", {}), "must_improve_pct", high=100),
-                   _metrics(raw.get("final_must_improve_pct", {}), "final_must_improve_pct", high=100),
+                                          "max_regression_pct", high=None)},
+                   _metrics(raw.get("must_improve_pct", {}), "must_improve_pct", high=None),
+                   _metrics(raw.get("final_must_improve_pct", {}), "final_must_improve_pct", high=None),
                    _lim(raw.get("max_noise_pct", 5), "max_noise_pct", low=0.001),
-                   _int(raw.get("blocks", 1), "blocks", 1, 10),
-                   _int(raw.get("final_blocks", 2), "final_blocks", 1, 10),
-                   trials, _int(raw.get("config_trials", min(4, trials)), "config_trials", 0, trials),
-                   _int(raw.get("patience", trials), "patience", 1, trials),
-                   _int(raw.get("aba_requests", 96), "aba_requests", 2, 1_000_000),
+                   _int(raw.get("blocks", 1), "blocks", 1),
+                   _int(raw.get("final_blocks", 2), "final_blocks", 1),
+                   trials, _int(raw.get("config_trials", min(4, trials)), "config_trials", 0),
+                   _int(raw.get("patience", trials), "patience", 1),
+                   _int(raw.get("aba_requests", 96), "aba_requests", 2),
                    boolean(raw.get("adaptive_config", False), "policy.adaptive_config"),
                    string(raw["optimization_goal"], "policy.optimization_goal", 1400)
                    if "optimization_goal" in raw else "")
@@ -291,20 +291,20 @@ class Profile:
     @classmethod
     def parse(cls, raw, ids, primary):
         obj(raw, "profile", cls.__dataclass_fields__, ())
-        cases = seq(raw.get("workloads", [primary]), "profile.workloads", minimum=1, maximum=12)
+        cases = seq(raw.get("workloads", [primary]), "profile.workloads", minimum=1, maximum=None)
         if any(x not in ids for x in cases):
             raise TuneError("unknown profile workload")
         _distinct(cases, "profile workloads")
         return cls(boolean(raw.get("enabled", True), "profile.enabled"), tuple(cases),
-                   _int(raw.get("requests", 64), "profile.requests", 2, 20000),
-                   _int(raw.get("warm_requests", 16), "profile.warm_requests", 2, 20000),
-                   _int(raw.get("top", 20), "profile.top", 5, 100),
+                   _int(raw.get("requests", 64), "profile.requests", 2),
+                   _int(raw.get("warm_requests", 16), "profile.warm_requests", 2),
+                   _int(raw.get("top", 20), "profile.top", 5),
                    _lim(raw.get("min_headroom_pct", 0.5), "profile.min_headroom_pct"),
                    _lim(raw.get("min_share_pct", 2), "profile.min_share_pct"),
-                   _int(raw.get("min_calls", 8), "profile.min_calls", 1, 1_000_000),
+                   _int(raw.get("min_calls", 8), "profile.min_calls", 1),
                    boolean(raw.get("diagnose_rejections", True), "profile.diagnose_rejections"),
                    boolean(raw.get("reprofile_each_round", True), "profile.reprofile_each_round"),
-                   _int(raw.get("retention_days", 0), "profile.retention_days", 0, 36500),
+                   _int(raw.get("retention_days", 0), "profile.retention_days", 0),
                    boolean(raw.get("objective_routing", False), "profile.objective_routing"))
 
 
@@ -320,12 +320,12 @@ class GPUWatch:
     @classmethod
     def parse(cls, raw):
         obj(raw, "gpu_watch", cls.__dataclass_fields__)
-        return cls(_lim(raw.get("poll_s", 1), "poll_s", low=0.05, high=60),
-                   _int(raw.get("clean_polls", 3), "clean_polls", 1, 40),
-                   _lim(raw.get("query_timeout_s", 5), "query_timeout_s", low=0.1, high=120),
-                   _lim(raw.get("wait_timeout_s", 0), "wait_timeout_s", high=86400),
-                   _int(raw.get("max_retries", 0), "max_retries", 0, 100),
-                   _int(raw.get("unattributed_memory_mib", 512), "unattributed_memory_mib", 0, 65535))
+        return cls(_lim(raw.get("poll_s", 1), "poll_s", low=0.05),
+                   _int(raw.get("clean_polls", 3), "clean_polls", 1),
+                   _lim(raw.get("query_timeout_s", 5), "query_timeout_s", low=0.1),
+                   _lim(raw.get("wait_timeout_s", 0), "wait_timeout_s"),
+                   _int(raw.get("max_retries", 0), "max_retries", 0),
+                   _int(raw.get("unattributed_memory_mib", 512), "unattributed_memory_mib", 0))
 
 
 @dataclass(frozen=True)
@@ -358,6 +358,7 @@ class LLM:
     skills: tuple = ()
     phase_guidance: bool = False
     anthropic_auth: str = "api_key"
+    edit_scope: str = "task"
 
     @classmethod
     def parse(cls, raw):
@@ -372,6 +373,11 @@ class LLM:
         required = boolean(raw.get("required", False), "llm.required")
         allow_http = boolean(raw.get("allow_insecure_http", False), "llm.allow_insecure_http")
         phase_guidance = boolean(raw.get("phase_guidance", False), "llm.phase_guidance")
+        edit_scope = raw.get("edit_scope", "task")
+        if edit_scope not in ("task", "repository"):
+            raise TuneError("llm.edit_scope must be task or repository")
+        if edit_scope == "repository" and not allow:
+            raise TuneError("llm.edit_scope=repository requires llm.allow_patches=true")
         if provider == "off":
             if allow or required or phase_guidance:
                 raise TuneError("llm.allow_patches, llm.required and llm.phase_guidance need an API provider")
@@ -403,9 +409,9 @@ class LLM:
         if auth not in ("api_key", "bearer") or (provider != "anthropic" and auth != "api_key"):
             raise TuneError("llm.anthropic_auth must be api_key or bearer for Anthropic Messages")
         return cls(provider, base, string(raw.get("model"), "llm.model", 200), key,
-                   _int(raw.get("max_calls", 6), "llm.max_calls", 1, 1000),
-                   _int(raw.get("max_output_tokens", 6000), "llm.max_output_tokens", 128, 32768),
-                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1, 3600), allow, field, required, allow_http, skills, phase_guidance, auth)
+                   _int(raw.get("max_calls", 6), "llm.max_calls", 1),
+                   _int(raw.get("max_output_tokens", 6000), "llm.max_output_tokens", 128),
+                   _int(raw.get("timeout_s", 120), "llm.timeout_s", 1), allow, field, required, allow_http, skills, phase_guidance, auth, edit_scope)
 
 
 @dataclass(frozen=True)
@@ -429,31 +435,37 @@ class Task:
     gpu_marker_required: bool = False
 
     @classmethod
-    def parse(cls, raw, base, engine="sglang"):
+    def parse(cls, raw, base, engine="sglang", edit_scope="task"):
         obj(raw, "kernel task", cls.__dataclass_fields__,
             ("id", "kernel_regex", "files", "evaluator", "shapes"))
-        files = tuple(editable(x, engine) for x in seq(raw["files"], "files", minimum=1, maximum=8))
+        repository = edit_scope == "repository"
+        files = tuple(relative(x) if repository else editable(x, engine)
+                      for x in seq(raw["files"], "files", minimum=1, maximum=None))
         unit = raw.get("unit")
-        if engine == "rsinfer" and (not isinstance(unit, str) or not re.fullmatch(r"kernels\.[a-zA-Z0-9_.]+", unit)):
-            raise TuneError("RSInfer kernel task requires its declared kernels.* Unit id")
-        if engine != "rsinfer" and unit is not None:
+        if engine == "rsinfer":
+            if repository:
+                if unit is not None and (not isinstance(unit, str) or not re.fullmatch(r"[a-zA-Z0-9_.]+", unit)):
+                    raise TuneError("invalid RSInfer Unit id")
+            elif not isinstance(unit, str) or not re.fullmatch(r"kernels\.[a-zA-Z0-9_.]+", unit):
+                raise TuneError("RSInfer kernel task requires its declared kernels.* Unit id")
+        elif unit is not None:
             raise TuneError("unit is an RSInfer kernel task field")
         _distinct(files, "editable files")
         regex = _regex(raw["kernel_regex"], "kernel_regex")
-        shapes = {slug(k, "shape id"): _lim(v, "shape weight", low=1e-6, high=1e6)
+        shapes = {slug(k, "shape id"): _lim(v, "shape weight", low=1e-6)
                   for k, v in obj(raw["shapes"], "shapes").items()}
-        if not 1 <= len(shapes) <= 64:
-            raise TuneError("kernel task needs 1–64 weighted shapes")
+        if not shapes:
+            raise TuneError("kernel task needs at least one weighted shape")
         return cls(slug(raw["id"]), regex, files, _argv(raw["evaluator"], "evaluator"), shapes,
                    flag_map(raw.get("required_flags", {}), "required_flags", engine=engine),
-                   _lim(raw.get("expected_speedup", 1.3), "expected_speedup", low=1.01, high=5),
+                   _lim(raw.get("expected_speedup", 1.3), "expected_speedup", low=1.01),
                    _lim(raw.get("min_gain_pct", 3), "kernel min_gain_pct", low=0.001),
                    _lim(raw.get("max_shape_regression_pct", 3), "max_shape_regression_pct"),
-                   _int(raw.get("max_attempts", 2), "max_attempts", 1, 20),
+                   _int(raw.get("max_attempts", 2), "max_attempts", 1),
                    _argv(raw.get("ncu_command", []), "ncu_command", minimum=0),
                    _regex(raw.get("ncu_kernel_regex", regex), "ncu_kernel_regex"),
                    tuple(_p(base, x) for x in seq(raw.get("manual_actions", []), "manual_actions",
-                                                   maximum=20)),
+                                                   maximum=None)),
                    _p(base, raw["shape_spec"]) if "shape_spec" in raw else None, unit,
                    string(raw["focus"], "kernel task focus", 1000) if "focus" in raw else "",
                    boolean(raw.get("gpu_marker_required", False), "kernel task gpu_marker_required"))
@@ -477,8 +489,8 @@ class RSInferSettings:
         if dtype not in ("bf16", "f32") or graph not in ("off", "auto", "required"):
             raise TuneError("RSInfer dtype must be bf16/f32 and cuda_graph off/auto/required")
         return cls(string(raw.get("served_model_name", "tune-rsinfer"), "model name", 120), dtype, graph,
-                   _int(raw.get("max_rows", 32), "rsinfer.max_rows", 1, 1024),
-                   _int(raw.get("max_context", 4096), "rsinfer.max_context", 8, 2**20),
+                   _int(raw.get("max_rows", 32), "rsinfer.max_rows", 1),
+                   _int(raw.get("max_context", 4096), "rsinfer.max_context", 8),
                    _lim(raw.get("mem_fraction", 0.80), "rsinfer.mem_fraction", low=0.05, high=0.99),
                    boolean(raw.get("live_probe", True), "rsinfer.live_probe"),
                    _p(base, raw["tokenizer_path"]) if "tokenizer_path" in raw else None)
@@ -578,7 +590,7 @@ class Config:
         if product not in ("L20", "H20"):
             raise TuneError("gpu_product must be L20 or H20")
         gpus = gpu_selectors(raw.get("gpus", []))
-        gpu_count = _int(raw.get("gpu_count", len(gpus)), "gpu_count", 1, 16)
+        gpu_count = _int(raw.get("gpu_count", len(gpus)), "gpu_count", 1)
         if gpus and len(gpus) != gpu_count:
             raise TuneError("gpu_count must equal the number of explicit gpus")
         module = raw.get("bench_module", "sglang.bench_serving")
@@ -588,11 +600,11 @@ class Config:
             raise TuneError("RSInfer has a dedicated HTTP bench client; remove bench_module")
         workloads = tuple(Workload.parse(x, base, engine) for x in
                           seq(raw["workloads"], "workloads", minimum=1,
-                              maximum=120 if "scenario_matrix" in raw else 12))
+                              maximum=None))
         final_workloads = tuple(Workload.parse(x, base, engine) for x in
-                                seq(raw.get("final_workloads", []), "final_workloads", maximum=120))
+                                seq(raw.get("final_workloads", []), "final_workloads", maximum=None))
         double_check = tuple(Workload.parse(x, base, engine) for x in
-                             seq(raw.get("double_check_workloads", []), "double_check_workloads", maximum=120))
+                             seq(raw.get("double_check_workloads", []), "double_check_workloads", maximum=None))
         check_primary = raw.get("double_check_primary")
         if double_check or check_primary is not None:
             if not settings or any(w.mlperf for w in double_check) or check_primary not in {w.id for w in double_check}:
@@ -600,7 +612,7 @@ class Config:
         manifest = _p(base, raw["benchmark_manifest"]) if "benchmark_manifest" in raw else None
         if manifest and not settings:
             raise TuneError("benchmark_manifest is for a prepared RSInfer scenario suite")
-        parity_tokens = _int(raw.get("parity_tokens", 16), "parity_tokens", 2, 128)
+        parity_tokens = _int(raw.get("parity_tokens", 16), "parity_tokens", 2)
         if settings and (parity_tokens >= settings.max_context or any(
                 not w.mlperf and (w.output_len >= settings.max_context or
                                   (w.exact_input_len and w.input_len + w.output_len > settings.max_context))
@@ -627,16 +639,19 @@ class Config:
         flags = flag_map(raw.get("flags", {}), "flags", engine=engine)
         sweeps = {slug(k, "sweep id"): flag_map(v, f"sweep {k}", mutable=True, engine=engine)
                   for k, v in obj(raw.get("sweeps", {}), "sweeps").items()}
-        if len(sweeps) > 64 or any(not v for v in sweeps.values()):
-            raise TuneError("sweeps require 1+ flags per entry, at most 64 entries")
+        if any(not v for v in sweeps.values()):
+            raise TuneError("sweeps require 1+ flags per entry")
         if settings:
             for mapping in (flags, *sweeps.values()):
                 validate_rsinfer_sweep(mapping, flags, settings.max_rows)
-        tasks = tuple(Task.parse(x, base, engine) for x in seq(raw.get("tasks", []), "tasks", maximum=20))
+        llm = LLM.parse(raw.get("llm", {}))
+        if llm.edit_scope == "repository" and engine != "rsinfer":
+            raise TuneError("llm.edit_scope=repository is supported for RSInfer")
+        tasks = tuple(Task.parse(x, base, engine, llm.edit_scope) for x in seq(raw.get("tasks", []), "tasks", maximum=None))
         _distinct([t.id for t in tasks], "kernel task id")
         build = _argv(raw.get("build", []), "build", minimum=0)
         built_paths = tuple(relative(x) for x in
-                            seq(raw.get("built_pythonpaths", []), "built_pythonpaths", maximum=8))
+                            seq(raw.get("built_pythonpaths", []), "built_pythonpaths", maximum=None))
         if any(p.startswith("sgl-kernel/") for t in tasks for p in t.files) and not (build and built_paths):
             raise TuneError("sgl-kernel sources require build and built_pythonpaths (no installed-wheel fallback)")
         if settings and (build or built_paths):
@@ -654,12 +669,12 @@ class Config:
                    product, gpus, _int(raw.get("port", 30000), "port", 1024, 65535),
                    module, flags, sweeps, workloads,
                    tuple(string(p, "parity prompt", 2000) for p in
-                         seq(raw["parity_prompts"], "parity_prompts", minimum=1, maximum=32)),
+                         seq(raw["parity_prompts"], "parity_prompts", minimum=1, maximum=None)),
                    parity_tokens, policy,
                    Profile.parse(raw.get("profile", {}), ids, policy.primary),
-                   LLM.parse(raw.get("llm", {})), tasks, out,
+                   llm, tasks, out,
                    _p(base, raw.get("lock_dir", "/tmp/sglang-tune-locks")),
-                   build, built_paths, {k: _int(v, f"timeout {k}", 1, 43200)
+                   build, built_paths, {k: _int(v, f"timeout {k}", 1)
                                         for k, v in times.items()},
                    idle, gpu_count, GPUWatch.parse(raw.get("gpu_watch", {})),
                    KnowledgeSettings.parse(raw.get("knowledge", {}), base, out), base, engine, settings,

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from .common import TuneError, canonical, obj, process, run, strict_json, tail, write_json
 from .config import all_cases
 from .evaluators.rsinfer_http import parse_prompts
+from .experiment_history import startup_diagnostic
 from .gpu import Contaminated, GPUUnavailable, process_identity
 from .measure import serving_sample
 from .profile import read_trace
@@ -270,9 +271,10 @@ class RSInferRunner(Runner):
             self._run([self.cfg.python, "-c", self.cuda_ordinal_probe, dev["uuid"]], anchor.path,
                       {**env, "CUDA_VISIBLE_DEVICES": str(ordinal)}, preflight / f"cuda-ordinal-{ordinal}.log", "doctor")
             self.cuda_ordinals.append(ordinal)
-        self._run([self.cfg.python, "-c", UNIT_PROBE,
-                   canonical([{"unit": t.unit, "files": t.files} for t in self.cfg.tasks])],
-                  anchor.path, env, preflight / "units.log", "doctor")
+        if self.cfg.llm.edit_scope == "task":
+            self._run([self.cfg.python, "-c", UNIT_PROBE,
+                       canonical([{"unit": t.unit, "files": t.files} for t in self.cfg.tasks])],
+                      anchor.path, env, preflight / "units.log", "doctor")
         if not self.bench_script.is_file():
             raise TuneError(f"RSInfer HTTP bench client not installed: {self.bench_script}")
         counts = {}
@@ -360,6 +362,9 @@ class RSInferRunner(Runner):
                 result = ready.get("result")
                 if (address.scheme != "tcp" or address.hostname != "127.0.0.1" or not address.port
                         or not isinstance(result, dict) or result.get("status") != "committed"):
+                    diagnostic = startup_diagnostic(result)
+                    if diagnostic:
+                        raise TuneError(f"RSInfer startup aborted: {diagnostic}")
                     raise TuneError(f"RSInfer failed to commit a loopback startup: {session.run_dir / 'control/control.json'}")
                 ident = identity(result.get("new_identity"))
                 try:

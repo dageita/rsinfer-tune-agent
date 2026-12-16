@@ -83,9 +83,10 @@
     "blocks": 1,
     "final_blocks": 2,
     "max_trials": 100,
-    "config_trials": 10,
+    "config_trials": 0,
     "patience": 10,
-    "adaptive_config": true
+    "adaptive_config": true,
+    "primary": "text-generation-c40"
   },
   "profile": {
     "enabled": true,
@@ -94,9 +95,38 @@
     "min_share_pct": 2,
     "min_headroom_pct": 0.5,
     "min_calls": 8,
-    "retention_days": 1
+    "retention_days": 1,
+    "objective_routing": true,
+    "reprofile_each_round": false,
+    "workloads": [
+      "text-generation-c40"
+    ]
   },
   "tasks": [
+    {
+      "id": "qwen35-bf16-linear-projection",
+      "unit": "kernels.reference",
+      "kernel_regex": "(?i)(?:cutlass::Kernel2<[^>]*bf16|ampere_bf16_[a-z0-9_]*gemm)",
+      "files": [
+        "engine/kernels/reference/ops.py"
+      ],
+      "evaluator": [
+        "{python}",
+        "{project}/rsinfer_tune/evaluators/rsinfer_bf16_linear.py"
+      ],
+      "shape_spec": "/src/rsinfer-tune-agent/configs/qwen35-9b-bf16-linear-shapes.json",
+      "shapes": {
+        "decode_attention": 2,
+        "decode_mlp_up": 3,
+        "decode_mlp_down": 3,
+        "prefill_mlp_up": 1,
+        "small_with_bias": 1
+      },
+      "expected_speedup": 1.2,
+      "min_gain_pct": 3,
+      "max_attempts": 3,
+      "focus": "The CUTLASS BF16 family is an aggregate profiling signal, not proof that every launch belongs to this wrapper. Optimize the pinned gemm.linear@1 projection for observed batch shapes. Keep BF16 input/output and bias semantics, preserve fallback outside optimized shapes, and prove the new CUDA marker and serving gain on search and double-check."
+    },
     {
       "id": "qwen35-gdn-packed-decode",
       "unit": "kernels.triton",
@@ -166,6 +196,7 @@
     "required": true,
     "max_calls": 1000,
     "allow_patches": true,
+    "edit_scope": "repository",
     "skills": [
       "measured-iteration",
       "gpu-bottlenecks",

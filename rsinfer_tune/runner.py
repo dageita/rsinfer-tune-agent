@@ -729,7 +729,31 @@ class Runner:
                            message=f"{candidate.name} | completed={sample['completed']}")
         return sample, probe
 
-    def checkpoint_measurement(self, label, path, identity, fn, *, service_retries=0, leg=None, workload=None):
+    @staticmethod
+    def clean_search_receipt(source, identity, *, require_probe=False):
+        try:
+            receipt = strict_json(source.read_bytes())
+            if "reused_from" in receipt or canonical(receipt["identity"]) != canonical(identity):
+                return None
+            artifact = receipt["artifact"]
+            workload = re.escape(identity["workload"])
+            if not re.fullmatch(rf"{workload}(?:-retry-[0-9]+)?", artifact):
+                return None
+            out = source.parent.parent / artifact
+            evidence = strict_json((out / "evidence.json").read_bytes())
+            sample, probe = receipt["value"]
+            if require_probe and (not probe or probe != strict_json((out / "parity.json").read_bytes())):
+                return None
+            if (evidence["state"] == "clean" and sample["backend"] == "rsinfer"
+                    and re.fullmatch(r"[0-9a-f]{64}", sample["workload_sha256"])
+                    and sample == strict_json((out / "sample.json").read_bytes())):
+                return receipt
+        except (OSError, TuneError, KeyError, TypeError, ValueError):
+            pass  # Optional reuse. A missing or unusable receipt requires a fresh leg.
+        return None
+
+    def checkpoint_measurement(self, label, path, identity, fn, *, service_retries=0, leg=None,
+                               workload=None, reuse_search_from=(), require_probe=False):
         receipt_path = path.parent / ".checkpoints" / f"{path.name}.json"
         if receipt_path.is_file():
             receipt = strict_json(receipt_path.read_bytes())
@@ -737,28 +761,63 @@ class Runner:
                 raise TuneError(f"measurement checkpoint inputs changed: {receipt_path}")
             self.control.event("measurement-resumed", group=label, leg=leg, workload=workload)
             return receipt["value"]
+        for directory in reuse_search_from:
+            source = directory / ".checkpoints" / receipt_path.name
+            if source == receipt_path:
+                continue
+            receipt = self.clean_search_receipt(source, identity, require_probe=require_probe)
+            if receipt is None and directory == self.root / "baseline":
+                # Follow an imported baseline receipt once to its actual cold sample.
+                try:
+                    link = strict_json(source.read_bytes())
+                    prior = (self.root / link["reused_from"]).resolve()
+                    run, phase, checkpoints, name = prior.relative_to(self.root.parent).parts
+                    if run.startswith("run-") and (phase, checkpoints, name) == ("baseline", ".checkpoints", source.name):
+                        receipt = self.clean_search_receipt(prior, identity, require_probe=require_probe)
+                        if receipt and receipt["value"] == link["value"]:
+                            source = prior
+                        else:
+                            receipt = None
+                except (OSError, TuneError, KeyError, TypeError, ValueError):
+                    pass
+            if receipt is not None:
+                origin = os.path.relpath(source, self.root)
+                write_json(receipt_path, {"identity": identity, "value": receipt["value"], "reused_from": origin})
+                self.control.event("measurement-reused", group=label, leg=leg, workload=workload,
+                                   message=f"search control from {origin}")
+                return receipt["value"]
         value, attempt = self.guarded(label, path, fn, service_retries=service_retries)
         write_json(receipt_path, {"identity": identity, "value": value, "artifact": attempt.name})
         return value
 
-    def serving_leg(self, candidate, out, *, short=False, final=False, group=None, workload_ids=None):
+    def serving_leg(self, candidate, out, *, short=False, final=False, group=None, workload_ids=None,
+                    reuse_search_from=(), baseline_sources=None):
         samples, probe = {}, None
         label = group or f"{candidate.name}-{out.name}"
-        # Restart the server for each case. Only fully checked samples are
-        # reusable, even if the controller dies before writing its trial journal.
+        # Each cache miss gets an independent cold launch. Completed receipts
+        # are usable even before the controller writes its trial journal.
         workloads = cases(self.cfg, final=final, short=short)
         if workload_ids is not None:
             by_id = {w.id: w for w in workloads}
             workloads = tuple(by_id[name] for name in workload_ids)
+        if reuse_search_from or baseline_sources:
+            self._clean(candidate.rev)
+        primary = case_primary(self.cfg, final=final, short=short)
         for w in workloads:
             self.control.check()
+            reuse = ()
+            if not (w.mlperf or short or final):
+                reuse = baseline_sources.get(w.id, ()) if baseline_sources is not None else reuse_search_from
+            if reuse and w.prompts:
+                self.check_input(w.prompts)
             identity = {"commit": candidate.rev.commit, "flags": candidate.flags,
                         "workload": w.id, "short": short, "final": final}
             samples[w.id], case_probe = self.checkpoint_measurement(
                 f"{label}/{w.id}", out / w.id, identity,
                 lambda path: self._serving_case(candidate, w, path, out.name, short=short, final=final),
-                service_retries=2, leg=out.name, workload=w.id)
-            if case_probe is not None:
+                service_retries=2, leg=out.name, workload=w.id, reuse_search_from=reuse,
+                require_probe=w.id == primary)
+            if w.id == primary and case_probe is not None:
                 probe = case_probe
         return samples, probe
 

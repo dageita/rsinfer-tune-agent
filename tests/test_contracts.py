@@ -180,6 +180,50 @@ class Contracts(unittest.TestCase):
 
 
 class SourcePinTest(unittest.TestCase):
+    def test_repository_action_can_edit_create_and_delete_across_units(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, run = root / "upstream", root / "run"
+            upstream.mkdir()
+            run.mkdir()
+            git(upstream, "init", "-q")
+            model, layer = "engine/models/qwen/unit.py", "engine/layers/fused.py"
+            kernel, obsolete = "engine/kernels/reference/ops.py", "engine/models/qwen/obsolete.py"
+            originals = {model: "def project(x): return x\n", kernel: "def linear(x): return x\n", obsolete: ""}
+            for name, source in originals.items():
+                path = upstream / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            git(upstream, "add", "--all")
+            git(upstream, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                "commit", "-qm", "pin")
+            pin = git(upstream, "rev-parse", "HEAD").strip()
+            cfg = SimpleNamespace(gpu_product="L20", source_repo=upstream, source_commit=pin,
+                                  llm=SimpleNamespace(edit_scope="repository"))
+            task = SimpleNamespace(id="gemm", files=(kernel,), unit="kernels.reference", gpu_marker_required=False)
+            action = {"kind": "patch", "hypothesis": "Fuse the model projection path", "trace_marker": "tune_fused1",
+                      "edits": [{"path": model, "old": originals[model],
+                                 "new": "from engine.layers.fused import fast\n\ndef project(x): return fast(x)\n"},
+                                {"path": layer, "old": None, "new": "def fast(x): return x\n"},
+                                {"path": obsolete, "old": "", "new": None}]}
+            with self.assertRaisesRegex(TuneError, "not allowed"):
+                validate_action(action, task)
+            invalid = {**action, "edits": [{"path": "../outside.py", "old": None, "new": "x = 1"}]}
+            with self.assertRaisesRegex(TuneError, "checkout-relative"):
+                validate_action(invalid, task, "repository")
+            sources = Sources(cfg, run)
+            try:
+                self.assertEqual(set(sources.repository_files(sources.base)), set(originals))
+                self.assertIn("def project", sources.read_snippets(sources.base, (model,))[model]["source"])
+                candidate = sources.apply(sources.base, "t001", action, task)
+                self.assertIn("def fast", (candidate.path / layer).read_text())
+                self.assertIn("return fast(x)", (candidate.path / model).read_text())
+                self.assertFalse((candidate.path / obsolete).exists())
+                self.assertEqual((upstream / model).read_text(), originals[model])
+                self.assertTrue((upstream / obsolete).is_file())
+            finally:
+                self.assertEqual(sources.close(), [])
+
     def test_imports_unadvertised_commit_from_shallow_local_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

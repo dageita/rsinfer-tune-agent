@@ -373,7 +373,7 @@ def main(argv=None, *, prog="rsinfer-tune", default_engine="rsinfer"):
     status = modes.add_parser("status", help="read current stage, benchmark leg, GPU occupancy and checkpoint")
     status.add_argument("run_dir", type=Path)
     status.add_argument("--watch", action="store_true")
-    prune = modes.add_parser("prune-profiles", help="preview or delete expired raw traces from completed runs")
+    prune = modes.add_parser("prune-profiles", help="preview or delete expired raw traces from idle completed, failed or paused runs")
     prune.add_argument("--runs-dir", type=Path, default=Path("runs"))
     prune.add_argument("--older-than-days", type=int, default=14)
     prune.add_argument("--apply", action="store_true", help="delete the listed files")

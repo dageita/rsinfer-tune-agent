@@ -1,10 +1,12 @@
 """Compact, source-scoped evidence from local RSI experiment artifacts."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
 
 from .common import TuneError, strict_json, write_json
+from .exploration import serving_mechanism
 
 
 SERVING_STAGES = {"serving_ab", "serving_aba", "serving_double_check"}
@@ -19,6 +21,33 @@ def read_object(path):
         return {}
 
 
+def startup_diagnostic(result):
+    if not isinstance(result, dict) or not isinstance(result.get("diagnostics"), list):
+        return ""
+    errors = []
+    for entry in result["diagnostics"]:
+        if not isinstance(entry, dict) or entry.get("severity") != "error" or not entry.get("reason"):
+            continue
+        reason = re.sub(r" at /[^\n]+/snapshots/[^/]+/engine/", " at engine/", str(entry["reason"]))
+        errors.append(f"{entry.get('code', '')} {entry.get('subject', '')} {reason}"[:500])
+    return " | ".join(errors[:3])
+
+
+def prior_startup_failure(root, trial):
+    reason = trial.get("reason", "")
+    if reason.startswith("RSInfer startup aborted: "):
+        return reason
+    if not reason.startswith("RSInfer failed to commit a loopback startup: "):
+        return ""
+    path = Path(reason.split(": ", 1)[1])
+    if path.parts[-3:] != ("rsinfer-run", "control", "control.json"):
+        return ""
+    if not path.resolve().is_relative_to((root / "trials").resolve()):
+        return ""
+    detail = startup_diagnostic(read_object(path).get("result"))
+    return "RSInfer startup aborted: " + detail if detail else ""
+
+
 def trial_summary(row):
     action = row.get("action", {})
     route = action.get("route", {})
@@ -27,7 +56,7 @@ def trial_summary(row):
     if row.get("status") == "promoted":
         outcome = "promoted"
     elif any(word in reason.lower() for word in (
-            "connection refused", "http wall timeout", "no space left", "gpu readiness", "address already in use",
+            "bench client changed after preflight", "connection refused", "http wall timeout", "no space left", "gpu readiness", "address already in use",
             "engine exited", "server exited", "request failed at ", "http 429", "http 50")):
         outcome = "infrastructure"
     elif stage in SERVING_STAGES and "gain_pct" in row and row.get("violations") and not row.get("reason"):
@@ -39,7 +68,7 @@ def trial_summary(row):
     else:
         outcome = "validation"
     keep = ("trial", "kind", "parent_commit", "parent_flags", "commit", "flags", "gain_pct",
-            "gain_workload", "kernel_gain_pct", "failure_stage", "artifact")
+            "gain_workload", "kernel_gain_pct", "failure_stage", "artifact", "mechanism")
     return {**{k: row[k] for k in keep if k in row}, "outcome": outcome,
             "direction": action.get("id") or route.get("symbol") or route.get("task") or "",
             "route_case": route.get("case"),
@@ -132,7 +161,7 @@ def export_markdown(cards, path):
 
 
 def relevant(directory, product, engine, model, scope):
-    evidence, rejected = [], []
+    evidence, rejected, failures = [], [], {}
     paths = sorted((directory / "experiments" / product).glob("run-*.json"), reverse=True)
     for path in paths:
         card = read_object(path)
@@ -143,9 +172,23 @@ def relevant(directory, product, engine, model, scope):
         for trial in reversed(card["trials"]):
             outcome = trial["outcome"]
             if outcome not in MEASURED_OUTCOMES:
+                if engine == "rsinfer" and run == path.stem and trial.get("kind") == "kernel":
+                    failure = prior_startup_failure(directory.parent / run, trial)
+                    if failure:
+                        key = re.sub(r"\.py:\d+", ".py", failure)
+                        failures.setdefault(key, {**trial, "run": run, "reason": failure,
+                                                  "comparison_scope": "exact" if exact else "related",
+                                                  "outcome": "startup_failed", "performance_measured": False})
                 continue
             item = {**trial, "run": run, "comparison_scope": "exact" if exact else "related",
                     "final_delivery": card["delivery"]["status"]}
+            if (run == path.stem and trial.get("direction", "").startswith("serving-")
+                    and re.fullmatch(r"t[0-9]+-kernel", trial["trial"])):
+                if not item.get("mechanism"):
+                    raw = read_object(directory.parent / run / "trials" / trial["trial"] / "action.json")
+                    edits = raw.get("edits")
+                    if isinstance(edits, list) and all(isinstance(e, dict) for e in edits):
+                        _, item["mechanism"] = serving_mechanism(edits)
             evidence.append(item)
             if (exact and outcome == "serving_rejected" and trial.get("kind") == "config"
                     and trial["gain_pct"] <= 0):
@@ -157,4 +200,24 @@ def relevant(directory, product, engine, model, scope):
     for item in evidence:
         key = (item["comparison_scope"], item["outcome"], item["direction"])
         diverse.setdefault(key, item)
-    return list(diverse.values())[:14], rejected
+    selected = list(diverse.values())[:14]
+    # Reserve space for the dominant kernel even when serving experiments fill the history.
+    for item in evidence:
+        if item["outcome"] == "kernel_rejected" and item not in selected:
+            selected.append(item)
+            break
+    # Keep distinct implementations of one operator visible across runs.
+    additional = [item for item in evidence if item["outcome"] == "kernel_rejected" and item not in selected]
+    selected.extend(additional[:4])
+    for item in selected:
+        if "kernel_gain_pct" not in item or not re.fullmatch(r"t[0-9]+-kernel", item["trial"]):
+            continue
+        run = item["run"]
+        if not re.fullmatch(r"run-[a-zA-Z0-9_-]+", run):
+            continue
+        comparison = directory.parent / run / "trials" / item["trial"] / "kernel" / "comparison.json"
+        shapes = read_object(comparison).get("shapes") or {}
+        if isinstance(shapes, dict):
+            item["shape_worst_pair_pct"] = {key: value["worst_pair_pct"] for key, value in shapes.items()
+                                            if isinstance(value, dict) and "worst_pair_pct" in value}
+    return selected + list(failures.values())[:4], rejected

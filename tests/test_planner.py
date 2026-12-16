@@ -17,10 +17,10 @@ class LLMConfigTest(unittest.TestCase):
     def parse(self, url, **kwargs):
         return LLM.parse({"provider": "openai_compatible", "model": "mock", "base_url": url, **kwargs})
 
-    def test_model_call_budget_accepts_1000(self):
-        self.assertEqual(self.parse("http://localhost:8080/v1", max_calls=1000).max_calls, 1000)
+    def test_model_call_budget_has_no_fixed_ceiling(self):
+        self.assertEqual(self.parse("http://localhost:8080/v1", max_calls=100000).max_calls, 100000)
         with self.assertRaisesRegex(TuneError, "llm.max_calls"):
-            self.parse("http://localhost:8080/v1", max_calls=1001)
+            self.parse("http://localhost:8080/v1", max_calls=0)
 
     def test_non_loopback_http_requires_a_boolean_opt_in(self):
         url = "http://10.20.30.40:8080/v1"

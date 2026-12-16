@@ -247,29 +247,95 @@ class ServingRecoveryTest(unittest.TestCase):
         fn.assert_called_once_with(first)
 
 
+    def test_search_control_reuses_matching_clean_receipt_and_measures_misses(self):
+        runner = self.runner
+        runner.root = self.out.parent
+        runner.monitor = mock.Mock()
+        runner.monitor.wait_clean.return_value = 0
+        baseline = runner.root / "baseline"
+        identity = {"commit": "original", "flags": {"sched.overlap": False},
+                    "workload": "qa", "short": False, "final": False}
+        sample = {"backend": "rsinfer", "workload_sha256": "a" * 64}
+        source = baseline / ".checkpoints/qa.json"
+        write_json(source, {"identity": identity, "value": [sample, None], "artifact": "qa-retry-0002"})
+        write_json(baseline / "qa-retry-0002/evidence.json", {"state": "clean"})
+        write_json(baseline / "qa-retry-0002/sample.json", sample)
+        measure = mock.Mock(return_value=[sample, None])
+
+        def control(trial, key=identity):
+            out = runner.root / trial / "a1/qa"
+            return runner.checkpoint_measurement(trial, out, key, measure, reuse_search_from=(baseline,))
+
+        self.assertEqual(control("t001"), [sample, None])
+        self.assertEqual(control("t002"), [sample, None])
+        self.assertEqual(control("t002"), [sample, None])
+        measure.assert_not_called()
+        receipt = json.loads((runner.root / "t002/a1/.checkpoints/qa.json").read_text())
+        self.assertEqual(receipt["reused_from"], "baseline/.checkpoints/qa.json")
+
+        control("t003", {**identity, "flags": {"sched.overlap": True}})
+        write_json(baseline / "qa-retry-0002/evidence.json", {"state": "discarded"})
+        control("t004")
+        self.assertEqual(measure.call_count, 2)
+
+
+    def test_imported_baseline_is_reused_by_search_and_preserves_original_receipt(self):
+        runner = self.runner
+        older, newer = (self.out.parent / name for name in ("run-older", "run-newer"))
+        runner.root = newer
+        baseline = older / "baseline"
+        stamp = {"commit": "original", "flags": {}, "workload": "qa", "short": False, "final": False}
+        sample, probe = {"backend": "rsinfer", "workload_sha256": "f" * 64}, ["same output"]
+        write_json(baseline / "qa/evidence.json", {"state": "clean"})
+        write_json(baseline / "qa/sample.json", sample)
+        write_json(baseline / "qa/parity.json", probe)
+        write_json(baseline / ".checkpoints/qa.json", {"identity": stamp, "artifact": "qa", "value": [sample, probe]})
+        measure = mock.Mock(side_effect=AssertionError("no cold launch expected"))
+        out = newer / "baseline"
+        self.assertEqual(runner.checkpoint_measurement("baseline", out / "qa", stamp, measure,
+                                                       reuse_search_from=(baseline,), require_probe=True),
+                         [sample, probe])
+        search = newer / "trials/t001/ab/block-01/a1"
+        self.assertEqual(runner.checkpoint_measurement("search", search / "qa", stamp, measure,
+                                                       reuse_search_from=(out,), require_probe=True),
+                         [sample, probe])
+        receipt = json.loads((search / ".checkpoints/qa.json").read_text())
+        self.assertEqual(receipt["reused_from"], "../run-older/baseline/.checkpoints/qa.json")
+        measure.assert_not_called()
+
+
 class ProfileRetentionTest(unittest.TestCase):
-    def test_expiry_preview_and_apply_only_touch_old_raw_profiles_of_completed_unlocked_runs(self):
+    def test_expiry_preview_and_apply_only_touch_old_raw_profiles_of_idle_runs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             traces = {}
             for name, state in (("old", "completed"), ("new", "completed"),
-                                ("paused", "paused"), ("locked", "completed")):
+                                ("paused", "paused"), ("failed", "failed"),
+                                ("running", "running"), ("locked", "paused")):
                 run = root / f"run-{name}"
                 write_json(run / "run_meta.json", {"kind": "run"})
                 write_json(run / "status.json", {"state": state})
                 (run / ".run.lock").touch()
-                trace = run / "profiles" / "after-t001-config" / "probe" / "capture.nsys-rep"
+                if name == "failed":
+                    trace = run / "trials" / "t001" / "diagnosis" / "a" / "trace.sqlite"
+                else:
+                    trace = run / "profiles" / "after-t001-config" / "probe" / "capture.nsys-rep"
                 write_json(trace, {})
                 write_json(trace.with_name("trace.json"), {})
+                write_json(run / "checkpoint.json", {"resume": True})
                 if name != "new":
                     old = time.time() - 5 * 86400
                     os.utime(trace, (old, old))
                 traces[name] = trace
             with lease(root / "run-locked/.run.lock"):
                 preview = prune_profiles(root, 3)
-                self.assertEqual(preview["files"], 1)
-                self.assertTrue(traces["old"].is_file())
-                self.assertEqual(prune_profiles(root, 3, apply=True)["files"], 1)
-            self.assertFalse(traces["old"].exists())
-            self.assertTrue(traces["old"].with_name("trace.json").is_file())
-            self.assertTrue(all(traces[name].is_file() for name in ("new", "paused", "locked")))
+                self.assertEqual(preview["files"], 3)
+                self.assertEqual(preview["skip_reasons"][str(root / "run-locked")], "run lock is held")
+                self.assertIn(str(root / "run-running"), preview["skipped_active_or_incomplete"])
+                self.assertTrue(all(trace.is_file() for trace in traces.values()))
+                self.assertEqual(prune_profiles(root, 3, apply=True)["files"], 3)
+            for name in ("old", "paused", "failed"):
+                self.assertFalse(traces[name].exists())
+                self.assertTrue(traces[name].with_name("trace.json").is_file())
+                self.assertTrue((root / f"run-{name}" / "checkpoint.json").is_file())
+            self.assertTrue(all(traces[name].is_file() for name in ("new", "running", "locked")))

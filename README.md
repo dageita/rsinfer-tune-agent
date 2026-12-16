@@ -66,6 +66,7 @@ python3 -m rsinfer_tune resume /path/to/run-dir
 ## 2. 测量与晋升
 
 - **Serving**：客户端直接使用 RSInfer `/v1/completions`。接受带预期 identity header/终态、真实 token usage、固定生成长度的完整 SSE；没有结束包、出现跨 identity 响应或请求数减少就拒绝。可用固定 seed 合成文本（`input_len` 是目标词数，不是输入 token 数）或 `prompts_path` 的 JSON 字符串数组。对比还核对有序 prompt 与每条请求 token 数的指纹，避免仅靠总数判定等价。记录吞吐、mean/P99 TTFT、mean/P99 TPOT 与 P99 E2E。TTFT/TPOT 从 streaming 事件观察，非内部 kernel 指标。
+- **粗筛 A 侧复用**：RSInfer 在同一 run 内，按工作负载复用相同提交和生效 flags 的干净测量。先前的基线、粗筛 A 侧和已晋升版本的粗筛 B 侧都能提供数据。缺失的工作负载按原流程补测。复用时日志发出 `measurement-reused`，检查点保存原测量收据路径。新候选 B、double-check、最终验收和 MLPerf 使用各自的验证流程。
 - **MLPerf**：RSInfer 版内置 LoadGen SUT 适配或可信外部 harness；`Server` / `Offline` 的 `PerformanceOnly` CPU 客户端。正式测量只读同设置、无错误的 VALID 原生 summary/detail；profile 抓取可以保存 INVALID 噪声/耗时证据，但不计收益。MLPerf Server 可重点看 TTFT/TPOT，Offline 可看 samples/tokens/s。用自己的 prompts、到达率、长短复试与 SLO；示例不是官方提交、准确率或合规认证。
 - **Search AB / double-check AB**：粗筛通过后用独立负载做 double-check，每块各测一次 A 和 B，同时通过 SLO、负载等价、parity 和波动守门。最终按 `final_blocks` 用完整负载与原始 baseline 复测，不达标就回原版。不要用太少请求推断 P99。RSInfer parity 比较 greedy **text、usage 和结束原因**，不宣称 token-id 同一（现有 HTTP API 不返回 token ids）；算子数值合同独立执行。
 - **热变更与冷基准**：开启 `rsinfer.live_probe` 时，用私有引擎静态检查并预览 action ladder；只有不涉及进程/框架重启、控制面替换、拓扑或显式状态操作的计划进入 live apply。要求新 identity 收据、live parity、反向 apply 恢复原 identity 与 parity。不能安全热改时留下 `cold-only` 原因，仍可在干净实例继续验证。热变更数据永不晋升，冷测前后检查 identity 与进程 roster。
@@ -202,6 +203,17 @@ and serving parity, search and double-check AB. A standalone kernel evaluator
 is available when a task supplies one. Discovery still needs observable
 operators, an authorized model and enough model call budget.
 
+With RSInfer objective routing, an optimization goal, paired traces and an
+authorized patch planner in repository mode, exhausting local tasks triggers
+`kernel-pivot`. The agent uses `rsinfer_tune/exploration.py` to seed hypotheses
+across serving paths. With phase guidance the model ranks the least explored
+directions and can invent alternatives. A declined patch rotates the direction
+without consuming a trial. The checkpoint stores visits and outcomes under
+`serving_exploration`. Promotion starts a fresh review on the new revision.
+Cross-unit experiments still require serving parity, search A/B and double-check
+A/B. Estimates are not evidence of a gain. Both `policy.max_trials` and
+`llm.max_calls` remain hard limits.
+
 
 ### 合入已验收的胜出版本
 
@@ -219,12 +231,16 @@ weaker headroom estimate of the pair. For throughput goals the estimate must
 meet the configured minimum gain. An estimate guides which experiment to run;
 promotion still depends on measured serving A/B and dispatch on both workloads.
 
-An empty route recommendation triggers `kernel-search` before stopping. The model
-sees previous patch excerpts and per-shape measurements. It can suggest a
-different implementation for the same measured route or request one missing
-workload trace at a time, with at most two additional traces per incumbent. A
-task can require a named Triton entrypoint with `gpu_marker_required` so
-renaming a Python wrapper is rejected before a microbenchmark.
+An empty recommendation or an untested proposal decline triggers
+`kernel-search`. A decline keeps other implementations of the route eligible
+and leaves the measured trial budget intact. The planner uses the allowed
+source files to screen out ideas that require another Unit. If more evidence
+can help, the agent captures only the missing members of up to two additional
+search/double-check pairs per incumbent. It can try a different workload role
+after reviewing a nearby concurrency, then ask the patch planner to inspect
+a fresh traced route. The primary serving workload and promotion thresholds
+still apply. A task can require a named Triton entrypoint with
+`gpu_marker_required`.
 
 For Qwen3.5-9B on L20, the v5 campaign includes a BF16 projection evaluator
 for `gemm.linear@1`. CUTLASS-family share is a routing signal. The candidate
@@ -251,6 +267,31 @@ Re-index existing runs and refresh the report:
 See [the local experiment analysis](docs/experiment-lessons.md) for the
 transferable findings and the RSInfer live-update evidence.
 
+### Repository-wide RSInfer edits
+
+Set `llm.edit_scope` to `"repository"` together with `llm.allow_patches=true`
+to let the model read and edit the private RSInfer checkout. Task files are
+routing hints in this mode. A patch can add, modify or delete regular UTF-8
+files across Units, including models, layers, kernels, manifests, deployment
+and build files. The model can request tracked source before proposing a patch.
+
+Changes outside the isolated kernel task are judged by cold serving
+search and double-check, greedy parity and the normal promotion gates.
+An expressly configured `gpu_marker_required` still requires dispatch proof.
+Use `--allow-model-code` to run generated code. When already running as root
+in the container, `--allow-root-model-code` authorizes execution as that user.
+The flags do not add operating-system privileges or isolate the child process.
+
+### Baseline reuse across runs
+
+An RSInfer run can reuse individual cold baseline measurements from earlier
+runs in the same output directory. The engine commit, effective settings,
+physical GPU, software versions, model, tokenizer, benchmark client and
+workload fingerprints must match. The primary sample must include a valid
+greedy parity probe. The new run measures missing workloads and records the
+original receipts for reused ones. Candidate B measurements, double-check,
+final validation and profiling continue through their own paths.
+
 ### Profile retention
 
 Baseline, rejected candidates, and diagnostic probes keep the extracted trace
@@ -262,8 +303,10 @@ Preview expired raw profiles, then add `--apply` to remove them:
     python3 -m rsinfer_tune prune-profiles --runs-dir runs --older-than-days 14
     python3 -m rsinfer_tune prune-profiles --runs-dir runs --older-than-days 14 --apply
 
-Pruning uses file age and skips locked or incomplete runs. Reports, summaries,
-and benchmark checkpoints are preserved. Set `"profile": {"retention_days": 14}`
+Pruning uses each file's modification time. Completed, failed and paused runs
+are eligible when their run lock is free. The command reports why a locked run
+or a run with an unverified state was skipped. Reports, trace summaries and
+benchmark checkpoints are preserved. Set `"profile": {"retention_days": 14}`
 (in the existing profile object) to prune automatically at run or resume.
 A value of 0 (default) disables automatic pruning.
 

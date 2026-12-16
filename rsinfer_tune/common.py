@@ -66,7 +66,7 @@ def strict_json(text):
 
 def number(value, label, *, low=0, high=None, integer=False):
     if (type(value) not in (int, float) or (integer and type(value) is not int)
-            or abs(value) > 1e100 or not math.isfinite(value)
+            or (not integer and (abs(value) > 1e100 or not math.isfinite(value)))
             or value < low or (high is not None and value > high)):
         raise TuneError(f"invalid {label}: {value!r}")
     return value
@@ -96,6 +96,10 @@ def slug(value, label="id"):
 
 
 def seq(value, label, *, minimum=0, maximum=1000):
+    if maximum is None:
+        if not isinstance(value, list) or len(value) < minimum:
+            raise TuneError(f"{label} must be an array with at least {minimum} entries")
+        return value
     if not isinstance(value, list) or not minimum <= len(value) <= maximum:
         raise TuneError(f"{label} must be an array ({minimum}–{maximum} entries)")
     return value
